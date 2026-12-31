@@ -388,7 +388,7 @@ void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *ar
 					} else if (target_all) {
 						printk("Sens set (%.2f,%.2f,%.2f) queued for all active trackers\n", x, y, z);
 					} else {
-						printk("Sens set (%.2f,%.2f,%.2f) queued for tracker %u\n", x, y, z, tracker_id);
+						printk("Sens set (%.2f,%.2f,%.2f) request sent to tracker %u\n", x, y, z, tracker_id);
 					}
 				} else if (overridden) {
 					printk("Sens set not queued: newer requests for active trackers (mask 0x%04X)\n",

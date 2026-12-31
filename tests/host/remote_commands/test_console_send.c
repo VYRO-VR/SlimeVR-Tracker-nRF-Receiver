@@ -254,7 +254,7 @@ static void test_manual_sens_set(void)
     char rounded[] = "send 7 sens 0.53,-0.53,-0.004";
     run_send_line(rounded);
     assert(requests == 4 && last_sens[0] == 53 && last_sens[1] == -53 && last_sens[2] == 0);
-    assert(strstr(console_reply, "(0.53,-0.53,0.00) queued for tracker 7"));
+    assert(strstr(console_reply, "(0.53,-0.53,0.00) request sent to tracker 7"));
     char edges[] = "send all sens -327.685,327.674,-0.135";
     run_send_line(edges);
     assert(requests == 5 && last_sens[0] == INT16_MIN && last_sens[1] == INT16_MAX && last_sens[2] == -14);
