@@ -16,22 +16,38 @@ LOG_MODULE_REGISTER(tracker_events, LOG_LEVEL_INF);
 #define POWER_INTENT_ACTIVITY_MS 10000U
 struct event_cache {
 	struct tracker_event event;
-	uint32_t last_rx, version, notified_generation, order, first_order;
+	uint32_t last_rx, order, first_order;
 	bool used, terminal, stale;
+};
+struct rest_event_cache {
+	struct event_cache base;
+	uint32_t version, notified_generation;
 };
 struct power_intent {
 	uint32_t received_at, order, watermark_order;
-	uint16_t sequence;
 	uint8_t phase;
 	bool ordered;
 };
+#if defined(CONFIG_RELAY)
+/* Relay suppression outlives calibration's silence-context window, but is
+ * still an intent, not an observation that the tracker entered system off. */
+struct relay_power_intent {
+	uint32_t received_at, order, activity_order;
+	uint8_t phase;
+	bool active, activity_ordered;
+};
+#endif
 struct tracker_cache {
 	uint32_t pairing_generation, nonce, retired_nonce, retired_at, high_at, order;
 	uint16_t high;
-	uint64_t seen;
 	bool initialized;
-	struct event_cache operations[OP_COUNT], rest[2];
+	uint64_t seen;
+	struct event_cache operations[OP_COUNT];
+	struct rest_event_cache rest[2];
 	struct power_intent power;
+#if defined(CONFIG_RELAY)
+	struct relay_power_intent relay_power;
+#endif
 };
 struct rx_event {
 	struct tracker_event event;
@@ -39,13 +55,15 @@ struct rx_event {
 };
 struct delivery {
 	struct tracker_event event;
-	uint32_t generation, received_at, cache_version;
+	uint32_t generation, cache_version;
 	uint8_t opcode;
 };
 static struct tracker_cache trackers[TRACKER_EVENT_MAX_TRACKERS];
 static uint32_t pairing_generations[TRACKER_EVENT_MAX_TRACKERS];
 static struct k_spinlock event_lock;
-K_MSGQ_DEFINE(event_rx_queue, sizeof(struct rx_event), RX_COUNT, 4);
+static char __noinit __aligned(4) _k_fifo_buf_event_rx_queue[RX_COUNT * sizeof(struct rx_event)];
+static STRUCT_SECTION_ITERABLE(k_msgq, event_rx_queue) =
+	Z_MSGQ_INITIALIZER(event_rx_queue, _k_fifo_buf_event_rx_queue, sizeof(struct rx_event), RX_COUNT);
 static uint32_t usb_generation = 1, subscription_generation = 1;
 static uint32_t lease_started, dropped;
 static uint8_t subscription_filter = 255, subscription_mask;
@@ -55,6 +73,32 @@ static uint32_t next_generation(uint32_t value)
 {
 	return ++value ? value : 1;
 }
+
+#if defined(CONFIG_RELAY)
+uint32_t tracker_events_power_down_mask(uint32_t now_ms, uint32_t membership_tail_ms)
+{
+	/* Keep modular age comparisons unambiguous even for a bad caller budget. */
+	uint32_t max_tail = (uint32_t)INT32_MAX - TRACKER_EVENT_WOM_ADVANCE_MS;
+	uint32_t duration = (membership_tail_ms < max_tail ? membership_tail_ms : max_tail)
+		+ TRACKER_EVENT_WOM_ADVANCE_MS;
+	uint32_t mask = 0;
+	k_spinlock_key_t key = k_spin_lock(&event_lock);
+	for (unsigned t = 0; t < TRACKER_EVENT_MAX_TRACKERS; ++t) {
+		struct tracker_cache *tracker = &trackers[t];
+		struct relay_power_intent *power = &tracker->relay_power;
+		if (tracker->pairing_generation != pairing_generations[t] || !power->active) continue;
+		int32_t age = (int32_t)(now_ms - power->received_at);
+		/* A receipt can race a caller's immediately preceding clock sample. */
+		if (age >= 0 && (uint32_t)age >= duration) {
+			power->active = false;
+		} else {
+			mask |= BIT(t);
+		}
+	}
+	k_spin_unlock(&event_lock, key);
+	return mask;
+}
+#endif
 
 static bool lease_active(uint32_t now)
 {
@@ -200,11 +244,18 @@ static bool newer(uint16_t a, uint16_t b)
 static bool unseen(struct tracker_cache *tracker, uint16_t seq, uint32_t now)
 {
 	if (!tracker->initialized || (uint32_t)(now - tracker->high_at) >= TRACKER_EVENT_TTL_MS) {
+		/* Preserve expanded order distances, even when more than a wire
+		 * half-range of other events followed an intent or operation. */
+		uint32_t rebase = 65536U;
+		if (tracker->initialized) rebase -= (int16_t)(seq - tracker->high);
 		tracker->order += 65536U;
 		/* Rebase, rather than discard, the power watermark. A delayed notice
 		 * older than a cancellation remains older in the new coordinate. */
-		if (tracker->power.ordered)
-			tracker->power.watermark_order = tracker->order + (int16_t)(tracker->power.sequence - seq);
+		if (tracker->power.ordered) tracker->power.watermark_order += rebase;
+#if defined(CONFIG_RELAY)
+		if (tracker->relay_power.phase) tracker->relay_power.order += rebase;
+		if (tracker->relay_power.activity_ordered) tracker->relay_power.activity_order += rebase;
+#endif
 		tracker->initialized = true;
 		tracker->high = seq;
 		tracker->seen = 1;
@@ -248,8 +299,7 @@ static struct event_cache *allocate_operation(struct tracker_cache *tracker, uin
 
 static struct delivery observation(const struct event_cache *cache, uint8_t reason, uint32_t now)
 {
-	struct delivery out = {.event = cache->event, .opcode = RCV_HID_OP_TRACKER_OBSERVATION,
-		.received_at = now};
+	struct delivery out = {.event = cache->event, .opcode = RCV_HID_OP_TRACKER_OBSERVATION};
 	out.event.outcome = CAL_OUTCOME_UNKNOWN;
 	if (out.event.event == CAL_EVENT_STATE) {
 		out.event.phase = out.event.kind == TRACKER_EVENT_KIND_FUSION_REST
@@ -262,6 +312,73 @@ static struct delivery observation(const struct event_cache *cache, uint8_t reas
 	return out;
 }
 
+#if defined(CONFIG_RELAY)
+static void relay_power_notice(struct tracker_cache *tracker, const struct tracker_event *event,
+			       uint32_t order, uint32_t now)
+{
+	struct relay_power_intent *power = &tracker->relay_power;
+	switch (event->phase) {
+	case POWER_WILL_WOM:
+	case POWER_WILL_SHUTDOWN:
+	case POWER_WILL_REBOOT:
+		/* A late notice cannot supersede a later operation that already
+		 * demonstrated that the tracker was running. */
+		if (power->activity_ordered && (int32_t)(order - power->activity_order) <= 0) return;
+		if (power->phase != event->phase) {
+			power->received_at = now;
+			power->order = order;
+			power->phase = event->phase;
+			power->active = true;
+		}
+		break;
+	case POWER_WOM_CANCELLED:
+		if (power->phase == POWER_WILL_WOM) {
+			power->phase = 0;
+			power->active = false;
+		}
+		break;
+	case POWER_BOOT:
+	case POWER_WAKE:
+	case POWER_WATCHDOG_RESET:
+		power->phase = 0;
+		power->active = false;
+		break;
+	}
+}
+
+static void relay_power_activity(struct tracker_cache *tracker, const struct tracker_event *event,
+				 uint32_t order, uint32_t now)
+{
+	struct relay_power_intent *power = &tracker->relay_power;
+	bool calibration = tracker_event_is_calibration(event->kind);
+	bool operation_start = calibration && (event->event == CAL_EVENT_ACCEPTED || event->event == CAL_EVENT_BEGIN);
+	bool operational = calibration || event->kind == TRACKER_EVENT_KIND_BUTTON
+		|| (event->kind == TRACKER_EVENT_KIND_TRACKER_REST
+		    && event->phase < TRACKER_REST_UNKNOWN && event->detail == TRACKER_REST_OBSERVED)
+		|| (event->kind == TRACKER_EVENT_KIND_FUSION_REST && event->phase < FUSION_REST_UNKNOWN);
+	if (!operational) return;
+	bool past_entry = power->phase
+		&& (int32_t)(now - power->received_at) > (int32_t)POWER_INTENT_ACTIVITY_MS;
+	if (past_entry) {
+		/* Even an old-sequence heartbeat was sent now; it fences all power
+		 * records through the highest sequence already received. */
+		order = tracker->order;
+		if (!power->activity_ordered || (int32_t)(order - power->activity_order) > 0) {
+			power->activity_order = order;
+			power->activity_ordered = true;
+		}
+	} else if (operation_start
+		   && (!power->activity_ordered || (int32_t)(order - power->activity_order) > 0)) {
+		power->activity_order = order;
+		power->activity_ordered = true;
+	}
+	if (power->phase && (past_entry || (operation_start && (int32_t)(order - power->order) > 0))) {
+		power->phase = 0;
+		power->active = false;
+	}
+}
+#endif
+
 static void power_notice(struct tracker_cache *tracker, const struct tracker_event *event,
 			 uint32_t order, uint32_t now)
 {
@@ -270,8 +387,10 @@ static void power_notice(struct tracker_cache *tracker, const struct tracker_eve
 	 * unseen() preserves this watermark across its quiet-interval reanchor. */
 	if (power->ordered && (int32_t)(order - power->watermark_order) <= 0) return;
 	power->ordered = true;
-	power->sequence = event->event_seq;
 	power->watermark_order = order;
+#if defined(CONFIG_RELAY)
+	relay_power_notice(tracker, event, order, now);
+#endif
 	if (power->phase && (uint32_t)(now - power->received_at) >= POWER_INTENT_RELEVANCE_MS)
 		power->phase = 0;
 	switch (event->phase) {
@@ -325,7 +444,7 @@ static const char *lookup(const char *const *names, size_t count, uint8_t value)
 	return value < count ? names[value] : "unknown";
 }
 
-static void log_delivery(const struct delivery *out)
+static void log_delivery(const struct delivery *out, uint32_t received_at)
 {
 	static const char *const kinds[] = {"none", "IMU_ZRO", "ACCEL_POSES", "MAG_MANUAL", "MAG_ONLINE", "GYRO_SENS", "TCAL_BOOT", "TCAL_RUNTIME"};
 	static const char *const events[] = {"NONE", "ACCEPTED", "BEGIN", "STEP", "END", "REJECTED", "STATE", "NOTICE"};
@@ -360,17 +479,17 @@ static void log_delivery(const struct delivery *out)
 	} else {
 		kind = "BUTTON"; phase = "CLICK_GROUP"; detail = e->detail == 255 ? "count_at_least" : "count";
 	}
-	LOG_INF("EVT%s trk=%u boot=%08x op=%u seq=%u kind=%s origin=%s event=%s phase=%s(%u) outcome=%s detail=%s(%u) rx_ms=%u",
+	LOG_DBG("EVT%s trk=%u boot=%08x op=%u seq=%u kind=%s origin=%s event=%s phase=%s(%u) outcome=%s detail=%s(%u) rx_ms=%u",
 		out->opcode == RCV_HID_OP_TRACKER_OBSERVATION ? " observation" : "", e->tracker_id,
 		e->nonce, e->operation_id, e->event_seq, kind, cal ? (e->kind & CAL_EVENT_ORIGIN_AUTO ? "auto" : "user") : "na",
-		lookup(events, 8, e->event), phase, e->phase, lookup(outcomes, 6, e->outcome), detail, e->detail, out->received_at);
+		lookup(events, 8, e->event), phase, e->phase, lookup(outcomes, 6, e->outcome), detail, e->detail, received_at);
 }
 
 /* No owner lock is held across logging or HID FIFO admission. A rest receipt is
  * committed only if both the cache version and subscription still match. */
-static void deliver(const struct delivery *out, bool log_event)
+static void deliver(const struct delivery *out, bool log_event, uint32_t received_at)
 {
-	if (log_event) log_delivery(out);
+	if (log_event) log_delivery(out, received_at);
 	if (!out->generation) return;
 	uint8_t record[TRACKER_EVENT_HID_LEN];
 	tracker_event_encode_hid(record, &out->event, out->opcode);
@@ -378,9 +497,9 @@ static void deliver(const struct delivery *out, bool log_event)
 	    || !hid_write_tracker_event(record, out->generation)) return;
 	if (out->event.event == CAL_EVENT_STATE && out->event.outcome == CAL_OUTCOME_NONE) {
 		k_spinlock_key_t key = k_spin_lock(&event_lock);
-		struct event_cache *rest = &trackers[out->event.tracker_id].rest[out->event.kind == TRACKER_EVENT_KIND_FUSION_REST];
-		if (rest->used && !rest->stale && rest->version == out->cache_version
-		    && out->generation == subscription_generation && same_event(&rest->event, &out->event))
+		struct rest_event_cache *rest = &trackers[out->event.tracker_id].rest[out->event.kind == TRACKER_EVENT_KIND_FUSION_REST];
+		if (rest->base.used && !rest->base.stale && rest->version == out->cache_version
+		    && out->generation == subscription_generation && same_event(&rest->base.event, &out->event))
 			rest->notified_generation = out->generation;
 		k_spin_unlock(&event_lock, key);
 	}
@@ -401,9 +520,11 @@ static void process_rx(const struct rx_event *rx)
 			for (unsigned i = 0; i < OP_COUNT; ++i)
 				if (tracker->operations[i].used && !tracker->operations[i].terminal)
 					output[count++] = observation(&tracker->operations[i], CAL_REASON_SESSION_CHANGED, rx->received_at);
-			for (unsigned i = 0; i < 2; ++i)
-				if (tracker->rest[i].used && !tracker->rest[i].stale)
-					output[count++] = observation(&tracker->rest[i], CAL_REASON_SESSION_CHANGED, rx->received_at);
+			for (unsigned i = 0; i < 2; ++i) {
+				const struct event_cache *cache = &tracker->rest[i].base;
+				if (cache->used && !cache->stale)
+					output[count++] = observation(cache, CAL_REASON_SESSION_CHANGED, rx->received_at);
+			}
 			tracker->retired_nonce = tracker->nonce;
 			tracker->retired_at = rx->received_at;
 		}
@@ -412,50 +533,63 @@ static void process_rx(const struct rx_event *rx)
 		memset(tracker->operations, 0, sizeof(tracker->operations));
 		memset(tracker->rest, 0, sizeof(tracker->rest));
 		memset(&tracker->power, 0, sizeof(tracker->power));
+#if defined(CONFIG_RELAY)
+		memset(&tracker->relay_power, 0, sizeof(tracker->relay_power));
+#endif
 	}
-	bool state = e->event == CAL_EVENT_STATE;
 	bool storage = tracker_event_is_calibration(e->kind) && e->event == CAL_EVENT_STEP && e->phase == CAL_PHASE_STORAGE;
-	struct event_cache *cache = state ? &tracker->rest[e->kind == TRACKER_EVENT_KIND_FUSION_REST] : find_operation(tracker, e);
+	struct rest_event_cache *rest = e->event == CAL_EVENT_STATE
+		? &tracker->rest[e->kind == TRACKER_EVENT_KIND_FUSION_REST] : NULL;
+	struct event_cache *cache = rest ? &rest->base : find_operation(tracker, e);
 	/* Long-lived heartbeats must be recognized before the half-range window. */
 	if (cache && cache->used && same_event(&cache->event, e)) {
 		if (tracker_event_is_calibration(e->kind))
 			power_operation_evidence(tracker, e, cache->order, rx->received_at);
+#if defined(CONFIG_RELAY)
+		relay_power_activity(tracker, e, cache->order, rx->received_at);
+#endif
 		cache->last_rx = rx->received_at;
 		if (cache->stale) {
 			cache->stale = false;
-			if (state) {
-				cache->notified_generation = 0;
+			if (rest) {
+				rest->notified_generation = 0;
 				output[count++] = (struct delivery){.event = *e, .opcode = RCV_HID_OP_TRACKER_OBSERVATION,
-					.generation = rx->subscription_generation, .received_at = rx->received_at,
-					.cache_version = cache->version};
+					.generation = rx->subscription_generation, .cache_version = rest->version};
 			}
 		}
 		goto done;
 	}
 	if (!unseen(tracker, e->event_seq, rx->received_at)) goto done;
 	uint32_t order = tracker->order - (uint16_t)(tracker->high - e->event_seq);
-	if (state && cache->used && (int32_t)(order - cache->order) <= 0) goto done;
+	if (rest && cache->used && (int32_t)(order - cache->order) <= 0) goto done;
 	output[count++] = (struct delivery){.event = *e, .opcode = RCV_HID_OP_TRACKER_EVENT,
-		.generation = rx->subscription_generation, .received_at = rx->received_at};
+		.generation = rx->subscription_generation};
+#if defined(CONFIG_RELAY)
+	if (e->kind != TRACKER_EVENT_KIND_POWER) relay_power_activity(tracker, e, order, rx->received_at);
+#endif
 	if (e->kind == TRACKER_EVENT_KIND_POWER) power_notice(tracker, e, order, rx->received_at);
-	if (state || (tracker_event_is_calibration(e->kind) && !storage)) {
+	if (rest || (tracker_event_is_calibration(e->kind) && !storage)) {
 		bool replacing = cache == NULL;
 		if (replacing) cache = allocate_operation(tracker, rx->received_at);
 		bool terminal = e->event == CAL_EVENT_END || e->event == CAL_EVENT_REJECTED;
 		/* An out-of-order historical start/step remains observable, but cannot
 		 * roll back a terminal result or the newest phase of an operation. */
 		if (replacing || !cache->used || ((int32_t)(order - cache->order) > 0 && (!cache->terminal || terminal))) {
-			uint32_t version = next_generation(cache->version);
-			if (!state) power_operation_evidence(tracker, e, order, rx->received_at);
+			if (rest) {
+				rest->version = next_generation(rest->version);
+				rest->notified_generation = 0;
+				output[count - 1].cache_version = rest->version;
+			} else {
+				power_operation_evidence(tracker, e, order, rx->received_at);
+			}
 			uint32_t first_order = replacing || !cache->used ? order : cache->first_order;
-			*cache = (struct event_cache){.event = *e, .last_rx = rx->received_at, .version = version,
+			*cache = (struct event_cache){.event = *e, .last_rx = rx->received_at,
 				.order = order, .first_order = first_order, .used = true, .terminal = terminal};
-			output[count - 1].cache_version = version;
 		}
 	}
  done:
 	k_spin_unlock(&event_lock, key);
-	for (unsigned i = 0; i < count; ++i) deliver(&output[i], true);
+	for (unsigned i = 0; i < count; ++i) deliver(&output[i], true, rx->received_at);
 }
 
 void tracker_events_process(uint32_t now)
@@ -471,23 +605,22 @@ void tracker_events_process(uint32_t now)
 				k_spin_unlock(&event_lock, key);
 				continue;
 			}
-			bool state = i >= OP_COUNT;
-			struct event_cache *cache = state ? &trackers[t].rest[i - OP_COUNT] : &trackers[t].operations[i];
-			uint32_t timeout = state ? TRACKER_EVENT_REST_STALE_MS : TRACKER_EVENT_CAL_SILENCE_MS;
+			struct rest_event_cache *rest = i >= OP_COUNT ? &trackers[t].rest[i - OP_COUNT] : NULL;
+			struct event_cache *cache = rest ? &rest->base : &trackers[t].operations[i];
+			uint32_t timeout = rest ? TRACKER_EVENT_REST_STALE_MS : TRACKER_EVENT_CAL_SILENCE_MS;
 			if (cache->used && !cache->terminal && !cache->stale && (uint32_t)(now - cache->last_rx) >= timeout) {
 				cache->stale = true;
-				out = observation(cache, state ? CAL_REASON_TRANSPORT_SILENCE
+				out = observation(cache, rest ? CAL_REASON_TRANSPORT_SILENCE
 					: silence_reason(&trackers[t], cache, now), now);
 				send = log_event = true;
-			} else if (state && cache->used && !cache->stale && matches(t, cache->event.kind, now)
-			           && cache->notified_generation != subscription_generation) {
+			} else if (rest && cache->used && !cache->stale && matches(t, cache->event.kind, now)
+			           && rest->notified_generation != subscription_generation) {
 				out = (struct delivery){.event = cache->event, .opcode = RCV_HID_OP_TRACKER_OBSERVATION,
-					.generation = subscription_generation, .received_at = cache->last_rx,
-					.cache_version = cache->version};
+					.generation = subscription_generation, .cache_version = rest->version};
 				send = true;
 			}
 			k_spin_unlock(&event_lock, key);
-			if (send) deliver(&out, log_event);
+			if (send) deliver(&out, log_event, now);
 		}
 	}
 	static uint32_t last_diagnostic, reported_drops;

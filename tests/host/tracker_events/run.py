@@ -7,13 +7,13 @@ ignored. Without @ directives packet lines advance the clock 100ms; after the
 first @ directive the input owns the clock until the next directive.
 An exclamation-mark line starts a new subscription and requests fresh snapshots.
 """
+
 import argparse
 from collections import defaultdict, deque
 import importlib.util
 import json
 import os
 from pathlib import Path
-import re
 import shlex
 import subprocess
 import sys
@@ -21,18 +21,20 @@ import tempfile
 import types
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'harness'))
-from c_extract import extract_block
-
-def function(text, name):
-    return extract_block(text, r'^[\w \t*]+\b' + re.escape(name) +
-                         r'\s*\([^;{}]*\)\s*\{') + '\n'
+from c_extract import esb_sources, extract_declaration, extract_define, extract_function, extract_struct
+from relay_support import relay_declarations, relay_helpers
 
 CASES = ('golden', 'decoder', 'timeout', 'storage', 'nonce', 'sequence',
          'long-heartbeat', 'subscriptions', 'rest', 'independent', 'pairing',
          'rest-long-sequence', 'rest-delivery-retry', 'json-rest', 'composite',
          'power-timeout', 'power-cancel', 'power-reanchor', 'power-expiry',
          'power-activity', 'power-new-operation', 'power-boot', 'power-clear',
-         'power-reset', 'json-power', 'power-long-sequence', 'power-long-reanchor')
+         'power-reset', 'json-power', 'power-long-sequence', 'power-long-reanchor',
+         'relay-power-basic', 'relay-power-ordering', 'relay-power-activity',
+         'relay-power-identity', 'relay-power-expiry', 'relay-power-wrap',
+         'relay-power-ingress-time', 'relay-power-reanchor', 'relay-power-validation', 'relay-policy-wom',
+         'relay-policy-outage', 'relay-policy-partial', 'relay-policy-cancel',
+         'relay-policy-query', 'relay-policy-repair')
 
 KERNEL = r'''
 #ifndef HOST_KERNEL_H
@@ -45,6 +47,9 @@ KERNEL = r'''
 extern uint32_t host_now;
 static inline uint32_t k_uptime_get_32(void) { return host_now; }
 static inline int64_t k_uptime_get(void) { return host_now; }
+static inline int64_t k_uptime_ticks(void) { return (int64_t)host_now * 32768 / 1000; }
+static inline uint32_t k_ms_to_ticks_ceil32(uint32_t ms) { return (uint32_t)(((uint64_t)ms * 32768 + 999) / 1000); }
+static inline uint32_t k_ticks_to_ms_ceil32(uint32_t ticks) { return (uint32_t)(((uint64_t)ticks * 1000 + 32767) / 32768); }
 struct k_spinlock { int unused; };
 typedef unsigned int k_spinlock_key_t;
 static inline k_spinlock_key_t k_spin_lock(struct k_spinlock *s) { (void)s; return 0; }
@@ -58,9 +63,11 @@ static inline void k_spin_unlock(struct k_spinlock *s, k_spinlock_key_t key) { (
 #define ARG_UNUSED(a) ((void)(a))
 #define BUILD_ASSERT(c,...) _Static_assert(c, #c)
 struct k_msgq { unsigned char *buffer; size_t item_size, capacity, read, count; };
-#define K_MSGQ_DEFINE(name,size,num,align) \
-    static unsigned char name##_buffer[(size)*(num)]; \
-    struct k_msgq name = { .buffer=name##_buffer,.item_size=(size),.capacity=(num) }
+#define __noinit
+#define __aligned(n)
+#define STRUCT_SECTION_ITERABLE(type, name) struct type name
+#define Z_MSGQ_INITIALIZER(name, buf, size, num) \
+    { .buffer=(unsigned char *)(buf), .item_size=(size), .capacity=(num) }
 static inline int k_msgq_put(struct k_msgq *q,const void *item,int timeout) {
     (void)timeout;
     if(q->count==q->capacity) return -ENOMSG;
@@ -87,6 +94,7 @@ static inline void host_log(const char *format, ...) { (void)format; }
 def load_client(root):
     # Only the external USB transport dependency is stubbed. Parser and pump
     # are imported intact, and the mixed-report test supplies device.read().
+    sys.path.insert(0, str(root / 'scripts'))
     sys.modules.setdefault('hid', types.ModuleType('hid'))
     spec = importlib.util.spec_from_file_location('event_test_hid_cmd', root / 'scripts/hid_cmd.py')
     module = importlib.util.module_from_spec(spec)
@@ -138,13 +146,71 @@ def parser_cases(client, record):
     print('PASS python-golden-and-mixed-report')
 
 
+def cache_cases(*binaries):
+    def packet(seq, operation, event=2, kind=1, phase=4, detail=0, nonce=1):
+        return bytes((0xe0, 2, 1, event, nonce, 0, 0, 0, seq, 0, operation, 0,
+                      kind, phase, detail, 0x43, 0x45)).hex()
+
+    def hid(ms, wire, opcode=225):
+        return f'{ms} fb00{opcode:02x}{wire[6:8]}02{wire[8:30]}'
+
+    def replay(name, lines, expected):
+        for binary in binaries:
+            result = subprocess.run([str(binary), 'replay'], input='\n'.join(lines) + '\n',
+                                    text=True, stdout=subprocess.PIPE, check=True)
+            actual = result.stdout.splitlines()
+            assert actual == expected, (name, binary.name, actual, expected)
+        print('PASS ' + name)
+
+    rest = packet(1, 0, 6, 0x20, 1)
+    older = packet(2, 0, 6, 0x20, 1)
+    latest = packet(3, 0, 6, 0x20, 0)
+    replay('rest-replacement', [rest, latest, older, latest, '!', '@500', '!', '@600'],
+           [hid(0, rest), hid(100, latest), hid(400, latest, 226), hid(500, latest, 226)])
+
+    starts = [packet(i, i) for i in range(1, 9)]
+    events = starts + [packet(9, 5, 0x14), packet(10, 9)]
+    heartbeat = starts[0]
+    newest = packet(11, 10)
+    retained = [(10200, 3, 3), (10300, 4, 4), (10500, 6, 6), (10600, 7, 7),
+                (10700, 8, 8), (10900, 10, 9), (11000, 1, 1), (11100, 11, 10)]
+    replay('operation-replacement',
+           events + [heartbeat, newest] + [f'@{ms}' for ms in range(10000, 11201, 100)],
+           [hid(i * 100, wire) for i, wire in enumerate(events)] + [hid(1100, newest)] +
+           [hid(ms, packet(seq, op, 0x54, detail=30), 226) for ms, seq, op in retained])
+
+    fusion = packet(2, 0, 6, 0x21, 1, 1)
+    begin = packet(3, 7)
+    reboot = packet(1, 7, nonce=2)
+    replay('nonce-cache-reset', [rest, fusion, begin, reboot, older, '!', '@10300'],
+           [hid(0, rest), hid(100, fusion), hid(200, begin),
+            hid(300, packet(3, 7, 0x54, detail=31), 226),
+            hid(300, packet(1, 0, 0x56, 0x20, 2), 226),
+            hid(300, packet(2, 0, 0x56, 0x21, 2, 1), 226),
+            hid(300, reboot), hid(10300, packet(1, 7, 0x54, detail=30, nonce=2), 226)])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source-root', type=Path,
                         default=Path(os.environ.get('SOURCE_ROOT', Path(__file__).resolve().parents[3])))
     parser.add_argument('--case', action='append', choices=CASES)
     parser.add_argument('--wire-input', type=Path)
+    parser.add_argument('--diagnostics', choices=['off', 'on'], help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.diagnostics is None:
+        outputs = []
+        for diagnostics in ('off', 'on'):
+            completed = subprocess.run(
+                [sys.executable, *sys.argv, '--diagnostics', diagnostics],
+                text=True, capture_output=True)
+            if completed.returncode:
+                sys.stderr.write(completed.stderr)
+                raise subprocess.CalledProcessError(completed.returncode, completed.args)
+            outputs.append(completed.stdout)
+        assert outputs[0] == outputs[1], 'diagnostics changed protocol/event output'
+        sys.stdout.write(outputs[0])
+        return
     root = args.source_root.resolve()
     client = load_client(root)
     with tempfile.TemporaryDirectory(prefix='receiver-events-') as directory:
@@ -154,22 +220,74 @@ def main():
         (path/'zephyr/kernel.h').write_text(KERNEL)
         (path/'zephyr/logging/log.h').write_text(LOGGING)
         (path/'zephyr/sys/util.h').write_text('#include <zephyr/kernel.h>\n')
-        esb = (root/'src/connection/esb.c').read_text()
-        lengths = esb[esb.index('static int composite_body_length('):esb.index('void event_handler(')]
-        composite = esb[esb.index('handle_composite_packet:'):esb.index('\n\t\t\t} break;', esb.index('handle_composite_packet:'))]
-        clear = function(esb, 'esb_clear')
+        raw = esb_sources(root)
+        esb = esb_sources(root, relay=True)
+        native = esb_sources(root, relay=False)
+        extract_spec = importlib.util.spec_from_file_location(
+            'tdma_loss_extract', Path(__file__).resolve().parent.parent / 'tdma_loss/run.py')
+        extract = importlib.util.module_from_spec(extract_spec)
+        extract_spec.loader.exec_module(extract)
+        header = (root/'src/connection/esb.h').read_text()
+        declarations = '\n'.join((
+            extract_define(header, 'ESB_PONG_FLAG_WOM_CONTROL'),
+            '#if defined(CONFIG_RELAY)',
+            extract.layout_declarations(esb, relay=True),
+            relay_declarations(esb),
+            '#else',
+            extract.layout_declarations(native, relay=False),
+            '#endif',
+        ))
+        clear = extract_function(raw, 'esb_clear')
+        if 'stop_pairing_locked(' in clear:
+            declarations += '\n' + '\n'.join(extract_declaration(esb, name) for name in (
+                'pairing_start_time', 'pairing_target_count', 'pairing_initial_count',
+                'pairing_target_reached_time', 'pairing_new_devices_blocked'))
+            clear = '\n'.join((extract_function(esb, 'reset_pairing_locked'),
+                               extract_function(esb, 'stop_pairing_locked'), clear))
+        (path/'esb_membership_declarations.inc').write_text(declarations)
+        membership = '\n'.join(extract_function(esb, name) for name in (
+            'tdma_loss_reset_windows', 'tdma_pack_config', 'esb_relay_ota_held_locked', 'relay_layout_stageable', 'relay_roster_eligible',
+            'relay_query_can_resume', 'relay_query_update_locked', 'tdma_shadow_observe',
+            'tdma_admissible_mask', 'tdma_shadow_forget_tracker', 'tdma_shadow_merge_locked',
+            'tdma_slot_ticks_for', 'tdma_staged_pong_mask', 'tdma_defer_wom_locked',
+            'tdma_staging_supported_locked', 'tdma_apply_locked',
+            'tdma_apply_finish', 'relay_auto_ladder_paused', 'esb_loss_operations_idle',
+            'relay_force_entry_allowed', 'tdma_recalculate', 'relay_auto_policy_update',
+            'relay_query_capture_locked', 'relay_query_begin'))
+        lengths = extract_function(esb, 'composite_body_length')
+        composite = ('#if !defined(CONFIG_RELAY)\n' +
+                     extract_function(native, 'esb_forward_tracker_packet') + '\n#endif\n' +
+                     extract_struct(raw, 'composite_result') + '\n' +
+                     '\n'.join(extract_function(raw, name) for name in (
+                         'composite_validate', 'esb_execute_composite', 'esb_receive_composite')))
+        native_membership = '\n'.join(extract_function(native, name) for name in (
+            'tdma_loss_reset_windows', 'tdma_pack_config', 'tdma_shadow_observe',
+            'tdma_shadow_forget_tracker', 'tdma_shadow_merge_locked', 'tdma_slot_ticks_for',
+            'tdma_recalculate'))
+        membership = '#if defined(CONFIG_RELAY)\n' + membership + '\n#else\n' + native_membership + '\n#endif\n'
+        if 'tdma_revoke_pairings(' in clear:
+            clear = ('#if defined(CONFIG_RELAY)\n' +
+                     extract_function(esb, 'tdma_revoke_pairings') + '\n#endif\n' + clear)
         (path/'esb_event_paths.inc').write_text(
-            lengths + '\nstatic void composite_receive(void) { do { switch (0) { case 0: {\n'
-            + composite.replace('handle_composite_packet:', '')
-            + '\n} break; } } while (0); }\n' + clear)
+            membership + '\n#if defined(CONFIG_RELAY)\n' + relay_helpers(esb) + '\n#endif\n' + lengths + '''
+static void tracked_tdma_shadow_observe(uint8_t tracker, enum tdma_shadow_evidence kind) {
+    assert(tracker==2 && kind==TDMA_SHADOW_EVIDENCE_DATA);
+    evidence_calls++;
+    tdma_shadow_observe(tracker, kind);
+}
+#define tdma_shadow_observe tracked_tdma_shadow_observe
+''' + composite + '\n#undef tdma_shadow_observe\n' + clear)
         binary = path/'test'
+        off_binary = path/'test-relay-off'
         command = shlex.split(os.environ.get('CC','cc')) + [
             '-std=c11','-Wall','-Wextra','-Werror','-Wno-misleading-indentation',
-            '-Wno-unused-parameter','-I'+str(path),'-I'+str(root/'src'),
+            '-Wno-unused-parameter','-Wno-unused-variable','-I'+str(path),'-I'+str(root/'src'),'-I'+str(root/'src/connection'),
             str(root/'src/tracker_events.c'), str(Path(__file__).with_name('fixture.c')),
-            '-o',str(binary),
         ]
-        subprocess.run(command,check=True)
+        if args.diagnostics == 'on':
+            command.append('-DCONFIG_TDMA_DIAGNOSTICS=1')
+        subprocess.run(command+['-DCONFIG_RELAY=1','-o',str(binary)],check=True)
+        subprocess.run(command+['-o',str(off_binary)],check=True)
         if args.wire_input is not None:
             completed = subprocess.run([str(binary),'replay'],input=args.wire_input.read_text(),
                                        text=True,capture_output=True,check=True)
@@ -185,11 +303,18 @@ def main():
             logging_module = importlib.util.module_from_spec(logging_spec)
             logging_spec.loader.exec_module(logging_module)
             logging_module.logging_cases(client)
+            cache_cases(binary, off_binary)
         for case in args.case or CASES:
             completed = subprocess.run([str(binary),case],text=True,capture_output=True)
             if completed.returncode:
                 sys.stderr.write(completed.stderr)
                 raise subprocess.CalledProcessError(completed.returncode, [str(binary),case])
+            if not case.startswith('relay-'):
+                off = subprocess.run([str(off_binary),case],text=True,capture_output=True)
+                if off.returncode:
+                    sys.stderr.write(off.stderr)
+                    raise subprocess.CalledProcessError(off.returncode, [str(off_binary),case])
+                assert off.stdout == completed.stdout, f'relay-off changed event output: {case}'
             if case=='golden':
                 parser_cases(client,bytes.fromhex(completed.stdout.strip()))
             if case=='json-rest':

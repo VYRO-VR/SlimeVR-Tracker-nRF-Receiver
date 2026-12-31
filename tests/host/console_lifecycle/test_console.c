@@ -7,7 +7,8 @@
 #include <string.h>
 #include "console.h"
 
-/* Only Zephyr/UART leaves are modeled; production.inc is extracted verbatim. */
+#define DT_NODE_HAS_STATUS(node, status) 1
+#define LOG_MODULE_REGISTER(...)
 #define CONFIG_CONSOLE_INPUT_MAX_LINE_LEN 128
 #define CONFIG_SLIMEVR_USB_DEVICE_MANUFACTURER "test"
 #define CONFIG_SLIMEVR_USB_DEVICE_PRODUCT "receiver"
@@ -54,9 +55,10 @@ struct k_msgq {
     unsigned char *data;
     size_t size, capacity, head, count;
 };
-#define K_MSGQ_DEFINE(name, size, depth, alignment) \
-    static unsigned char name##_storage[(size) * (depth)]; \
-    static struct k_msgq name = {name##_storage, size, depth, 0, 0}
+#define __noinit
+#define __aligned(n)
+#define STRUCT_SECTION_ITERABLE(type, name) struct type name
+#define Z_MSGQ_INITIALIZER(name, buf, size, depth) {(unsigned char *)(buf), size, depth, 0, 0}
 static int k_msgq_put(struct k_msgq *queue, const void *message, int timeout)
 {
     assert(timeout == K_NO_WAIT);
@@ -119,10 +121,13 @@ static int uart_fifo_fill(const struct device *dev, const uint8_t *bytes, int si
     return size;
 }
 
-#include "production.inc"
-
 /* Worker scheduling is controlled by dequeue + production admission gate below. */
-static void console_thread(void) {}
+static void console_dispatch_line(char *line)
+{
+    assert(false);
+}
+
+#include "production.inc"
 static void stage(const char *text)
 {
     assert(rx_count == 0);
@@ -156,6 +161,45 @@ static void empty(void)
 
 int main(void)
 {
+    char max_line[CONSOLE_LINE_MAX_LEN + 1];
+    memset(max_line, 'a', CONSOLE_LINE_MAX_LEN);
+    max_line[CONSOLE_LINE_MAX_LEN] = '\0';
+    assert(console_submit_line(NULL, 4) == -EINVAL);
+    assert(console_submit_line("info", 0) == -EINVAL);
+    assert(console_submit_line(max_line, CONSOLE_LINE_MAX_LEN) == -EINVAL);
+    assert(thread_creations == 0);
+    empty();
+
+    assert(console_submit_line("info", 4) == 0);
+    assert(thread_creations == 1);
+    accepted("info");
+    assert(console_submit_line(max_line, CONSOLE_LINE_MAX_LEN - 1) == 0);
+    assert(thread_creations == 1);
+    struct console_line_message max_msg = dequeue();
+    assert(console_line_is_current(max_msg.epoch));
+    assert(strlen(max_msg.line) == CONSOLE_LINE_MAX_LEN - 1);
+    assert(memcmp(max_msg.line, max_line, CONSOLE_LINE_MAX_LEN - 1) == 0);
+
+    assert(console_submit_line("uptime", 6) == 0);
+    assert(console_submit_line("help", 4) == 0);
+    struct console_line_message submitted_held = dequeue();
+    console_serial_close();
+    assert(console_line_is_current(submitted_held.epoch));
+    console_serial_stop();
+    assert(!console_line_is_current(submitted_held.epoch));
+    empty();
+    assert(console_submit_line("list", 4) == 0);
+    accepted("list");
+
+    for (unsigned i = 0; i < CONSOLE_LINE_QUEUE_DEPTH; i++) {
+        assert(console_submit_line("help", 4) == 0);
+    }
+    assert(console_submit_line("overflow", 8) == -EBUSY);
+    for (unsigned i = 0; i < CONSOLE_LINE_QUEUE_DEPTH; i++) {
+        accepted("help");
+    }
+    empty();
+
     /* Startup stale UART bytes are still discarded before readiness. */
     stage("stale\n");
     console_serial_start();

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise remote calibration parser boundaries without USB or radio hardware."""
+
 import importlib.util
 import contextlib
 import io
@@ -14,6 +15,11 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+sys.path.insert(0, str(HERE.parent / "harness"))
+from c_extract import console_sources, extract_block, extract_function
+from relay_config import select_relay
+
+sys.path.insert(0, str(ROOT / "scripts"))
 sys.modules.setdefault("hid", types.ModuleType("hid"))
 spec = importlib.util.spec_from_file_location("hid_cmd", ROOT / "scripts/hid_cmd.py")
 sender = importlib.util.module_from_spec(spec)
@@ -61,6 +67,22 @@ class CalibrationSend(unittest.TestCase):
                 with self.subTest(target=target, tokens=tokens):
                     with self.assertRaises(ValueError):
                         sender.build_send(target, tokens)
+
+
+class SensSend(unittest.TestCase):
+    def test_nearest_hundredths(self):
+        for text, values in (
+            ("0.53,-0.53,-0.004", (53, -53, 0)),
+            ("0.53,-0.53,-1e-1000", (53, -53, 0)),
+            ("-327.685,327.674,-0.135", (-32768, 32767, -14)),
+            ("0.125,0.135,-0.125", (12, 14, -12)),
+        ):
+            with self.subTest(text=text):
+                wire = b"\x07" + b"".join(v.to_bytes(2, "little", signed=True) for v in values)
+                self.assertEqual(sender.build_send("7", ["sens", text]), (0x0c, wire))
+        for text in ("-327.686,0,0", "0,327.675,0"):
+            with self.assertRaises(ValueError):
+                sender.build_send("7", ["sens", text])
 
 
 class WomSend(unittest.TestCase):
@@ -139,33 +161,34 @@ if __name__ == "__main__":
         temporary = Path(directory)
         (temporary / "zephyr/sys").mkdir(parents=True)
         (temporary / "esb.h").write_text("struct esb_evt;\n")
-        (temporary / "zephyr/sys/printk.h").write_text("#define printk(...) ((void)0)\n")
+        (temporary / "zephyr/sys/printk.h").write_text("int printk(const char *fmt, ...);\n")
+        (temporary / "console_u8.inc").write_text(
+            extract_function(console_sources(ROOT), "parse_u8_arg"))
         binary = temporary / "console-send"
         subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
             "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
-            "-g", "-O1", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-g", "-O1", "-ffast-math", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
             "-fno-pie", "-no-pie", "-I", str(temporary), "-I", str(ROOT / "src"),
-            str(ROOT / "src/console_send.c"), str(HERE / "test_console_send.c"),
+            str(ROOT / "src/console_send.c"), str(ROOT / "src/parse_args.c"),
+            str(HERE / "test_console_send.c"),
             "-o", str(binary),
         ], check=True)
         subprocess.run([str(binary)], check=True)
-        extract_spec = importlib.util.spec_from_file_location("extract", HERE.parent / "tdma_loss/run.py")
-        extract = importlib.util.module_from_spec(extract_spec)
-        extract_spec.loader.exec_module(extract)
-        source = (ROOT / "src/rcv_cmd.c").read_text()
-        production = "\n".join(extract.function(source, name) for name in (
+        source = select_relay((ROOT / "src/rcv_cmd.c").read_text())
+        production = "\n".join(extract_function(source, name) for name in (
             "fill_ack", "remote_hid_abort", "remote_hid_begin", "remote_wom_result",
             "remote_wom_poll", "remote_wom_begin", "rcv_cmd_remote_wom_command",
             "on_remote_confirm"))
-        start = source.index("if (opcode == ESB_PONG_FLAG_WOM_CONTROL)")
-        end = source.index("} else if (opcode == ESB_PONG_FLAG_SENS_SET)", start)
+        wom = extract_block(source, r"\bif\s*\(\s*opcode\s*==\s*ESB_PONG_FLAG_WOM_CONTROL\s*\)\s*\{")
         production += ("\nstatic uint8_t hid_wom(const uint8_t *buf, size_t args_len) {\n"
                        "uint8_t seq=buf[1], opcode=buf[2], target=buf[4], status;\n"
-                       "const uint8_t *args = &buf[4];\n" + source[start:end] +
-                       "} else { assert(false); } return status; }\n")
+                       "const uint8_t *args = &buf[4];\n" + wom +
+                       " else { assert(false); } return status; }\n")
         prelude, cases = (HERE / "test_wom_completion.c").read_text().split("/* PRODUCTION BODIES */")
         generated = temporary / "wom.c"
-        generated.write_text(prelude + production + cases)
+        timeout_def = next(line for line in (ROOT / "src/connection/esb.h").read_text().splitlines()
+                           if line.startswith("#define ESB_WOM_COMMAND_TIMEOUT_MS "))
+        generated.write_text(timeout_def + "\n" + prelude + production + cases)
         binary = temporary / "wom"
         subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
             "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",

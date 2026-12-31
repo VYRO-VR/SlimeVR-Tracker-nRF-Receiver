@@ -1,24 +1,30 @@
-/* SDK/HW leaves are modeled; all selected production functions are inserted by
- * run_radio.py. Tracker processing beyond private ingress is a counted sentinel.
- * No RF timing, RTOS scheduling, or unbounded SDK DISABLED wait proof is implied. */
+/* SDK/HW leaves are modeled; selected production functions are inserted by
+ * run_radio.py. No RF timing, RTOS scheduling or unbounded SDK wait proof. */
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
+#include "connection/tracker_event_protocol.h"
 
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #define ARG_UNUSED(x) ((void)(x))
+#define BIT(n) (1u << (n))
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define TEST_ALL_JOIN_CONFIG_GRACE_MS 1500
 #define MAX_TRACKERS 8
 #define K_NO_WAIT 0
 #define CONFIG_RADIO_TX_POWER 0
 #define RADIO_RETRANSMIT_DELAY 250
-#define RADIO_RF_CHANNEL 42
+#define CONFIG_RADIO_RF_CHANNEL 42
+#define RADIO_RF_CHANNEL CONFIG_RADIO_RF_CHANNEL
 #define ESB_RF_CHANNEL_DEFAULT 255
 #define SYS_STATUS_CONNECTION_ERROR 1
 #define RADIO_STATE_STATE_Disabled 0
 #define ESB_PROTOCOL_ESB_DPL 1
+#define ESB_BITRATE_2MBPS_BLE 4
 #define ESB_MODE_PTX 0
 #define ESB_MODE_PRX 1
 #define ESB_TXMODE_MANUAL 1
@@ -28,34 +34,43 @@
 #define ESB_DEFAULT_CONFIG {0}
 #define AC_FRAME_SIZE 16
 
+/* PROTOCOL CONSTANTS */
+
 typedef int atomic_t;
+typedef int atomic_val_t;
 static int atomic_get(const atomic_t *value) { return *value; }
 static void atomic_set(atomic_t *value, int next) { *value = next; }
+static void atomic_or(atomic_t *value, int bits) { *value |= bits; }
+static void atomic_and(atomic_t *value, int bits) { *value &= bits; }
 static bool atomic_cas(atomic_t *value, int old, int next)
 {
     if (*value != old) return false;
     *value = next;
     return true;
 }
-struct esb_payload { uint8_t length, pipe; bool noack; uint8_t data[64]; };
+struct esb_payload { uint8_t length, pipe; bool noack; int8_t rssi; uint8_t data[64]; uint32_t rx_ticks, rx_context; bool rx_pose; };
 struct esb_evt { int evt_id; unsigned tx_attempts; };
 struct esb_config {
-    int protocol, mode, tx_output_power, retransmit_delay, tx_mode;
+    int protocol, mode, bitrate, tx_output_power, retransmit_delay, tx_mode;
     bool selective_auto_ack, use_fast_ramp_up;
     void (*event_handler)(const struct esb_evt *);
+    void (*rx_metadata_handler)(const struct esb_payload *, uint32_t *, bool *);
     void (*ack_handler)(const uint8_t *, uint8_t, uint32_t, struct esb_payload *, bool *, bool *);
 };
 static struct { unsigned STATE; } radio;
 #define NRF_RADIO (&radio)
 static atomic_t home_beacon_tx_result, radio_operation_busy;
 static bool esb_initialized, esb_radio_fault;
+static unsigned relay_control_wake;
+static void k_sem_give(unsigned *sem) { *sem = 1; }
 static uint8_t receiver_rf_channel, base_addr_0[4], base_addr_1[4], addr_prefix[8];
 static struct esb_payload rx_payload;
 static unsigned info_logs, error_logs, warning_logs;
-#define LOG_INF(...) ((void)++info_logs)
-#define LOG_ERR(...) ((void)++error_logs)
-#define LOG_WRN(...) ((void)++warning_logs)
-#define LOG_DBG(...) ((void)0)
+static void host_log(const char *format, ...) { (void)format; }
+#define LOG_INF(...) (++info_logs, host_log(__VA_ARGS__))
+#define LOG_ERR(...) (++error_logs, host_log(__VA_ARGS__))
+#define LOG_WRN(...) (++warning_logs, host_log(__VA_ARGS__))
+#define LOG_DBG(...) host_log(__VA_ARGS__)
 static unsigned downstream_ack, downstream_pose, downstream_pairing, downstream_command;
 static unsigned init_calls, disable_calls, write_calls, start_calls, rx_start_calls;
 static unsigned sequence_clock, restored_at, released_at;
@@ -72,8 +87,85 @@ static struct esb_payload sent_payload, incoming;
 static bool incoming_ready;
 static const struct esb_payload *dma_payload;
 static unsigned status_errors;
+static unsigned irq_lock(void) { return 0; }
+static void irq_unlock(unsigned key) { (void)key; }
+#if defined(CONFIG_TDMA_DIAGNOSTICS)
+struct k_spinlock { bool held; };
+typedef unsigned int k_spinlock_key_t;
+static k_spinlock_key_t k_spin_lock(struct k_spinlock *lock)
+{
+    k_spinlock_key_t key = irq_lock();
+    assert(!lock->held);
+    lock->held = true;
+    return key;
+}
+static void k_spin_unlock(struct k_spinlock *lock, k_spinlock_key_t key)
+{
+    assert(lock->held);
+    lock->held = false;
+    irq_unlock(key);
+}
+#endif
+static int64_t k_uptime_get(void) { return 1234; }
+static uint32_t k_uptime_get_32(void) { return 1234; }
+static int k_msgq_put(void *queue, const void *item, int timeout);
+struct pairing_event { uint8_t packet[8]; };
+static int esb_pairing_msgq;
+static bool esb_pairing;
+static atomic_t pairing_new_devices_blocked;
+static uint8_t stored_trackers = MAX_TRACKERS;
+/* SLOT DECLARATIONS */
+/* DIAGNOSTIC DECLARATIONS */
+static uint32_t decision_ready_mask, decision_fence_mask;
+static atomic_t test_all_state_valid, test_all_enabled, test_all_confirmed_mask, test_all_ready_after_ms[MAX_TRACKERS];
+static uint8_t last_pose[16];
+static unsigned data_evidence;
+static void (*remote_confirm_cb)(uint8_t, uint8_t, uint16_t);
+enum tdma_shadow_evidence { TDMA_SHADOW_EVIDENCE_PING, TDMA_SHADOW_EVIDENCE_DATA };
+static void tdma_shadow_observe(uint8_t id, enum tdma_shadow_evidence evidence)
+{ (void)id; if (evidence == TDMA_SHADOW_EVIDENCE_DATA) ++data_evidence; }
+static uint32_t k_ticks_to_us_floor32(uint32_t ticks) { return ticks; }
+/* SDK conversion and console policy leaves; radio cases keep detail off. */
+static uint64_t k_ticks_to_us_floor64(uint64_t ticks) { return ticks * 1000000 / 32768; }
+static bool esb_get_stats_detailed_enabled(void) { return false; }
+static uint16_t test_all_wire_tps(void) { return 0; }
+static void test_all_invalidate_tracker(uint8_t id, int64_t at) { (void)id; (void)at; }
+static const char *esb_pong_flag_name(uint8_t flag) { (void)flag; return "command"; }
+static void remote_wom_receive(uint8_t id, uint8_t flag, const uint8_t *data, uint8_t counter)
+{ (void)id; (void)flag; (void)data; (void)counter; ++downstream_command; }
+static uint32_t sys_get_be32(const uint8_t *p)
+{ return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
+static uint16_t sys_get_be16(const uint8_t *p) { return ((uint16_t)p[0] << 8) | p[1]; }
+static uint8_t crc8_ccitt(uint8_t crc, const uint8_t *p, size_t n)
+{
+    while (n--) {
+        crc ^= *p++;
+        for (unsigned i = 0; i < 8; ++i)
+            crc = (uint8_t)((crc << 1) ^ ((crc & 0x80) ? 0x07 : 0));
+    }
+    return crc;
+}
+static int esb_find_tracker(uint64_t address) { (void)address; return -1; }
+static void tdma_check_slot(uint8_t id, uint32_t ticks, int8_t rssi) { (void)id; (void)ticks; (void)rssi; }
+static int check_packet_sequence(uint8_t id, uint8_t sequence) { (void)id; (void)sequence; return 0; }
+static bool hid_write_packet_n(const uint8_t *packet, uint8_t rssi)
+{ (void)rssi; memcpy(last_pose, packet, 16); ++downstream_pose; return true; }
+static bool tracker_events_receive(const uint8_t *packet, uint8_t length, uint32_t now)
+{ struct tracker_event e; (void)now; return tracker_event_decode(packet, length, &e); }
+static bool data_collect_is_target(uint8_t id) { (void)id; return false; }
+static bool data_collect_batch_is_target(uint8_t id) { (void)id; return false; }
+static void data_collect_write(const uint8_t *packet, uint8_t length, int8_t rssi)
+{ (void)packet; (void)length; (void)rssi; ++downstream_pose; }
+static void esb_ota_relay_process_tracker_packet(const uint8_t *packet, uint8_t length, uint32_t rx_ticks)
+{ (void)packet; (void)length; (void)rx_ticks; ++downstream_command; }
+static void esb_send_remote_command(uint8_t id, uint8_t command)
+{ tracker_slots[id].tracker_remote_command = command; ++downstream_command; }
+static int k_msgq_get(void *queue, void *item, int timeout)
+{ (void)queue; (void)item; (void)timeout; return -ENOMSG; }
 
-void event_handler(const struct esb_evt *event);
+
+static void event_handler(const struct esb_evt *event);
+static void relay_rx_metadata(const struct esb_payload *, uint32_t *, bool *);
 static void esb_ack_handler_cb(const uint8_t *, uint8_t, uint32_t,
                                struct esb_payload *, bool *, bool *);
 static uint8_t esb_rf_channel_decode(uint8_t channel)
@@ -202,22 +294,27 @@ static struct observation queued;
 static unsigned queue_calls;
 static int observations;
 static bool queue_full;
-static unsigned irq_lock(void) { return 0; }
-static void irq_unlock(unsigned key) { (void)key; }
 static uint32_t auto_channel_generation(void) { return 7; }
-static int64_t k_uptime_get(void) { return 1234; }
-static int k_msgq_put(void *queue, const void *item, int timeout)
-{
-    assert(queue == &observations && timeout == K_NO_WAIT);
-    queue_calls++;
-    if (queue_full) return -ENOMSG;
-    memcpy(&queued, item, sizeof(queued));
-    return 0;
-}
 /* ACTUAL_RECEIVE_ON */
 #else
 /* ACTUAL_RECEIVE_OFF */
 #endif
+static int k_msgq_put(void *queue, const void *item, int timeout)
+{
+    assert(timeout == K_NO_WAIT);
+#if TEST_FEATURE_ON
+    if (queue == &observations) {
+        ++queue_calls;
+        if (queue_full) return -ENOMSG;
+        memcpy(&queued, item, sizeof(queued));
+        return 0;
+    }
+#endif
+    assert(queue == &esb_pairing_msgq);
+    (void)item;
+    ++downstream_pairing;
+    return 0;
+}
 /* ACTUAL_ACK */
 /* ACTUAL_EVENT */
 /* ACTUAL_LIFECYCLE */
@@ -226,7 +323,9 @@ static int k_msgq_put(void *queue, const void *item, int timeout)
 static void reset(void)
 {
     home_beacon_tx_result = radio_operation_busy = 0;
+    radio_startup_state = ESB_RADIO_READY;
     esb_initialized = esb_radio_fault = radio_fault = false;
+    relay_profile = relay_control_wake = 0;
     info_logs = error_logs = warning_logs = status_errors = 0;
     init_calls = disable_calls = write_calls = start_calls = rx_start_calls = 0;
     sequence_clock = restored_at = released_at = 0;
@@ -243,6 +342,7 @@ static void reset(void)
     dma_payload = NULL;
     downstream_ack = downstream_pose = downstream_pairing = downstream_command = 0;
     incoming_ready = false;
+    data_evidence = 0;
 }
 static void frame_make(uint8_t frame[16])
 {
@@ -327,12 +427,15 @@ static void test_ingress(void)
 #endif
     /* Ordinary packets must reach the downstream boundary, not be swallowed. */
     frame[0] = 1;
+    frame[1] = 0;
+    frame[16] = 0x42;
     bool has_payload = true, suppress = true;
     struct esb_payload ack = {0};
-    esb_ack_handler_cb(frame, 16, 1, &ack, &has_payload, &suppress);
-    receive_frame(frame, 16, 1);
+    esb_ack_handler_cb(frame, 17, 1, &ack, &has_payload, &suppress);
+    receive_frame(frame, 17, 1);
     assert(downstream_ack == 1 && !has_payload && !suppress);
-    assert(downstream_pose == 1 && downstream_pairing == 1 && downstream_command == 1);
+    assert(downstream_pose == 1 && downstream_pairing == 0 && downstream_command == 0);
+    assert(data_evidence == 1 && memcmp(last_pose, frame, 16) == 0);
 }
 static void test_commit_logging(void)
 {
@@ -359,25 +462,36 @@ static void test_init_logging(void)
 {
     reset();
     assert(esb_initialize(false) == 0);
+    assert(!relay_control_wake);
     assert(info_logs == 2 && error_logs == 0);
+    assert(esb_radio_quiesce() == 0);
+    relay_profile = RELAY_PROFILE_120HZ;
+    assert(esb_initialize_quiet(true) == 0);
+    assert(!relay_control_wake);
     assert(esb_radio_quiesce() == 0);
     unsigned before = info_logs;
     assert(esb_initialize_quiet(false) == 0);
+    assert(relay_control_wake == 1);
+    relay_control_wake = 0;
     assert(info_logs == before);
     assert(esb_initialize_quiet(false) == -EALREADY && warning_logs == 1);
+    assert(!relay_control_wake);
     assert(esb_radio_quiesce() == 0);
     receiver_rf_channel = 84; /* Startup from a different saved home remains visible. */
     assert(esb_initialize(false) == 0 && physical_channel == 84);
+    assert(relay_control_wake == 1);
     assert(info_logs == before + 2);
     for (unsigned quiet = 0; quiet < 2; quiet++) {
         for (unsigned failure = 0; failure < 3; failure++) {
             reset();
+            relay_profile = RELAY_PROFILE_120HZ;
             if (failure == 0) fail_init = -EINVAL;
             if (failure == 1) fail_channel = -EINVAL;
             if (failure == 2) fail_address = -EINVAL;
             assert(esb_initialize_internal(false, quiet) == -EINVAL);
             assert(error_logs == 1 && status_errors == 1 && disable_calls == 1);
             assert(!esb_initialized && !sdk_active);
+            assert(!relay_control_wake);
             if (quiet) assert(info_logs == 0);
             else assert(info_logs > 0);
         }

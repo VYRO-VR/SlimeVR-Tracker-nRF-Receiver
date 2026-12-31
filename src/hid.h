@@ -26,7 +26,25 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-void hid_write_packet_n(const uint8_t *data, uint8_t rssi);
+/* Drop types 1 and 4 when their quaternion in bytes 2 to 9 is all zero. */
+static inline bool hid_packet_is_filtered(const uint8_t *data)
+{
+	return (data[0] == 1 || data[0] == 4)
+		&& (data[2] | data[3] | data[4] | data[5] |
+		    data[6] | data[7] | data[8] | data[9]) == 0;
+}
+
+#if defined(CONFIG_RELAY)
+/* True when admitted or filtered. On false, relay retains the record for
+ * retry and the attempt does not increment the drop count. */
+bool hid_try_write_packet_n(const uint8_t *data, uint8_t rssi);
+#endif
+/* Count a report that was discarded for good. IRQ safe. */
+void hid_note_dropped(const uint8_t *data);
+/* True only when the report is admitted to the HID FIFO. */
+bool hid_write_packet_n(const uint8_t *data, uint8_t rssi);
+/* Called under the same IRQ lock as the admitted type-3 record. */
+bool hid_try_write_status_continuation(uint8_t data[16]);
 /* Nonzero subscription generation; false means the FIFO did not accept it. */
 bool hid_write_tracker_event(const uint8_t record[16], uint32_t generation);
 uint32_t hid_get_current_tps(void);
@@ -34,6 +52,5 @@ uint32_t hid_get_total_drop_count(void);
 uint32_t hid_get_total_tracker_drop_count(uint8_t tracker_id);
 
 void hid_reset_rssi_smooth(uint8_t tracker_id);
-void hid_reset_all_rssi_smooth(void);
 
 #endif

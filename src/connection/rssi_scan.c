@@ -215,11 +215,7 @@ disable:
 
 static uint8_t get_current_effective_channel(void)
 {
-	uint8_t ch = esb_get_receiver_channel();
-	if (ch == 0xFF) {
-		ch = CONFIG_RADIO_RF_CHANNEL;
-	}
-	return ch;
+	return esb_rf_channel_resolve(esb_get_receiver_channel());
 }
 
 static bool better_channel(
@@ -265,13 +261,12 @@ static struct {
 
 void rssi_scan_run_and_print(void)
 {
-	if (esb_radio_operation_begin()) {
-		printk("RSSI scan busy: radio in use\n");
+	int admission = esb_radio_operation_begin();
+	if (admission) {
+		printk(admission == -EBUSY ? "RSSI scan busy: radio in use\n" :
+		       "RSSI scan unavailable: radio startup or teardown failed\n");
 		return;
 	}
-	// Ensure HF clock is running (best-effort). This is already started by ESB thread,
-	// but keeping it explicit makes the scan less fragile.
-	(void)clocks_start();
 
 	printk(
 		"RSSI scan (ESB channels %u..%u): samples/ch/sweep=%u, sweeps=%d (total=%u samples/ch)\n",

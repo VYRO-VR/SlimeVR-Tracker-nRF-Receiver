@@ -25,6 +25,9 @@
 
 #include <esb.h>
 #include <stdint.h>
+#if defined(CONFIG_RELAY)
+#include "relay_coord.h"
+#endif
 
 // Ping/Pong constants (shared protocol)
 #define ESB_PING_TYPE 0xF0
@@ -74,6 +77,10 @@ static inline uint8_t esb_rf_channel_decode(uint8_t stored)
 	}
 	return stored;
 }
+
+/* Convert a decoded channel to its physical RF channel. */
+uint8_t esb_rf_channel_resolve(uint8_t channel);
+
 // Remote command flags for PONG data[7]
 #define ESB_PONG_FLAG_NORMAL 0x00
 #define ESB_PONG_FLAG_SHUTDOWN 0x01
@@ -118,9 +125,11 @@ static inline uint8_t esb_rf_channel_decode(uint8_t stored)
 #define ESB_WOM_TIMEOUT_MAX_MINUTES 35791
 #define ESB_WOM_TIMEOUT_CLEAR 0xffff
 #define ESB_WOM_ENTER 0xfffe
+#define ESB_WOM_COMMAND_TIMEOUT_MS 5000
 #define ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON 0x34  // Start batch raw data collection (data[8] = target Hz)
 #define ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF 0x35 // Stop batch raw data collection
-#define ESB_PONG_FLAG_METADATA_REQUEST 0x36 // Request selected metadata section/chunk
+#define ESB_PONG_FLAG_DATA_COLLECT_METADATA 0x36 // Request selected metadata section/chunk
+#define ESB_PONG_FLAG_METADATA_REQUEST ESB_PONG_FLAG_DATA_COLLECT_METADATA
 #define ESB_METADATA_MASK_VALID 0x3F
 #define ESB_PONG_FLAG_MAG_AUTO_ON 0x25      // Enable online magnetometer calibration
 #define ESB_PONG_FLAG_MAG_AUTO_OFF 0x26     // Disable online magnetometer calibration
@@ -154,17 +163,13 @@ static inline uint8_t esb_rf_channel_decode(uint8_t stored)
 #define ESB_OTA_FW_INFO_TYPE 0x22  // Firmware info report (tracker → receiver)
 #define ESB_OTA_BEGIN_TYPE 0x23    // Begin OTA session (receiver → tracker)
 #define ESB_OTA_VERIFY_TYPE 0x24   // Request CRC verification (receiver → tracker)
-#define ESB_OTA_ACTIVATE_TYPE 0x25 // Activate new firmware (receiver → tracker)
+#define ESB_OTA_ACTIVATE_TYPE 0x25   // Activate new firmware (receiver → tracker)
+#define ESB_OTA_DATA_CRC32_TYPE 0x26 // OTA firmware data + LE32 CRC32 (receiver → tracker)
 
-void event_handler(struct esb_evt const *event);
-int clocks_start(void);
 int esb_initialize(bool);
 /* Internal background transactions suppress only routine initialization INFO. */
 int esb_initialize_quiet(bool tx);
-void esb_deinitialize(void);
 
-void esb_set_addr_discovery(void);
-void esb_set_addr_paired(void);
 void esb_set_addr_unified(void);
 
 int esb_add_pair(uint64_t addr, bool checksum);
@@ -172,7 +177,6 @@ int esb_pop_pair(void);
 
 void esb_start_pairing(void);
 void esb_start_pairing_with_count(uint8_t target_count);
-void esb_reset_pair(void);
 void esb_finish_pair(void);
 int esb_clear(void);
 #if defined(CONFIG_TDMA_DIAGNOSTICS)
@@ -198,6 +202,8 @@ struct esb_auto_loss_snapshot {
 	bool cap_pending;
 	uint8_t home;
 	bool eligible;
+	/* Relay can use silence while a member awaits normal eviction. */
+	bool relay_eligible;
 };
 void esb_get_auto_loss_snapshot(struct esb_auto_loss_snapshot *out);
 /* Invalidate evidence at excluded-session admission, including short sessions
@@ -210,16 +216,15 @@ void esb_auto_loss_fence(void);
  * The next edge of every stream is anchor-only, including an early returner
  * whose last packet predates this baseline. Snapshot and fence are atomic. */
 void esb_auto_loss_rebase(struct esb_auto_loss_snapshot *out);
-void esb_write_sync(uint16_t led_clock);
-void esb_receive(void);
 
 // Statistics display control
 bool esb_toggle_stats_detailed(void);                   // Toggle detailed stats on/off
 void esb_set_stats_detailed(uint32_t duration_seconds); // Enable for duration (0 = toggle)
 bool esb_get_stats_detailed_enabled(void);              // Get current status
-uint32_t esb_get_stats_detailed_remaining(void);        // Get remaining time (0 if no auto-disable)
 
 // Remote command API
+#define ESB_REMOTE_CMD_TOKEN_MAX 0x7fffU
+
 /* WOM control: 0=query, 1..35791=set, ESB_WOM_TIMEOUT_CLEAR=clear override,
  * ESB_WOM_ENTER=request immediate WOM admission (not proof of sleep).
  * target=0xff scans active slots (~1s). One fresh nonzero token per request;
@@ -228,24 +233,49 @@ uint32_t esb_send_remote_wom_command(uint8_t target_id, uint16_t minutes, uint16
 /* Exact transaction outcome; positive errno on failure, value=0 on successful clear,
  * value=ESB_WOM_ENTER on accepted entry, otherwise timeout minutes. */
 bool esb_get_remote_wom_result(uint8_t id, uint16_t token, uint16_t *minutes, uint16_t *error);
+/* Whether a matching transaction still has time left, including relay staging. */
+bool esb_remote_wom_waiting(uint8_t id, uint16_t token);
 void esb_cancel_remote_wom_command(uint32_t mask, uint16_t token);
 void esb_send_remote_command(uint8_t tracker_id, uint8_t command_flag);
 /* Clear only a pending OTA abort command; preserves unrelated commands. */
 void esb_clear_remote_ota_abort(uint8_t tracker_id);
 void esb_send_remote_command_arg(uint8_t tracker_id, uint8_t command_flag, uint8_t arg);
+bool esb_send_remote_command_arg_tx(uint8_t tracker_id, uint8_t command_flag, uint8_t arg, uint16_t token);
+/* Publish a validated target/flag with IRQs already locked by the caller.
+ * Stores only: no blocking or logging. Used to commit raw session flags with
+ * the matching local session transition. */
+void esb_publish_remote_command_locked(uint8_t tracker_id, uint8_t command_flag, uint8_t arg);
 /* Active-scan then queue. Returns bitmask of targeted tracker ids. Blocks ~1s. */
 uint32_t esb_send_remote_command_all(uint8_t command_flag);
+uint32_t esb_send_remote_command_all_tx(uint8_t command_flag, uint16_t token);
 /* Targeted test commands: publish TPS, then queue the flag. Return the
  * targeted-tracker bitmask; invalidate sticky-all state. */
 uint32_t esb_send_remote_command_test_on(uint8_t tracker_id, uint16_t tps);
+uint32_t esb_send_remote_command_test_on_tx(uint8_t tracker_id, uint16_t tps, uint16_t token);
 uint32_t esb_send_remote_command_test_off(uint8_t tracker_id);
-/* Active-scan then queue. Return bitmask of targeted tracker ids. Blocks ~1s. */
+uint32_t esb_send_remote_command_test_off_tx(uint8_t tracker_id, uint16_t token);
+/* Active-scan then queue. Return bitmask of targeted tracker ids. Blocks ~1s.
+ * Sticky all-target test policies survive HID completion and timeout. */
 uint32_t esb_send_remote_command_test_on_all(uint16_t tps);
+uint32_t esb_send_remote_command_test_on_all_tx(uint16_t tps, uint16_t token);
 uint32_t esb_send_remote_command_test_off_all(void);
-void esb_send_remote_command_sens(uint8_t tracker_id, float x, float y, float z);
+uint32_t esb_send_remote_command_test_off_all_tx(uint16_t token);
+/* SENS_SET arguments are signed hundredths, as transmitted. */
+bool esb_send_remote_command_sens(uint8_t tracker_id, int16_t x, int16_t y, int16_t z);
+bool esb_send_remote_command_sens_tx(uint8_t tracker_id, int16_t x, int16_t y, int16_t z, uint16_t token);
+/* Reserve before deferring the scan, so newer targeted SENS_SETs keep their slots. */
+bool esb_remote_sens_scan_begin(void);
+/* After a successful reservation: scan for ~1s, queue, and return the queued and overridden masks. */
+uint32_t esb_send_remote_command_sens_all_tx(int16_t x, int16_t y, int16_t z, uint16_t token,
+					   uint32_t *overridden);
 bool esb_send_remote_command_sens_auto(uint8_t tracker_id, uint8_t axis, uint16_t revolutions);
+bool esb_send_remote_command_sens_auto_tx(uint8_t tracker_id, uint8_t axis, uint16_t revolutions, uint16_t token);
 /* Active-scan then queue. Returns bitmask of targeted tracker ids. Blocks ~1s. */
 uint32_t esb_send_remote_command_sens_auto_all(uint8_t axis, uint16_t revolutions);
+uint32_t esb_send_remote_command_sens_auto_all_tx(uint8_t axis, uint16_t revolutions, uint16_t token);
+/* Retire a nonzero HID token from every slot and sticky policy. Caller holds
+ * irq_lock; cancel withdraws only commands owned solely by this token. */
+void esb_finish_remote_command_locked(uint16_t token, bool cancel);
 /* Queue a metadata repair request without replacing an existing control flag.
  * mask selects metadata sections; chunk selects a dense tcal block (0..254) or all (255). */
 bool esb_request_metadata(uint8_t tracker_id, uint8_t mask, uint8_t chunk);
@@ -257,18 +287,35 @@ int esb_clear_all_trackers_channel(void);
 typedef void (*esb_channel_change_done_cb_t)(bool success);
 void esb_set_channel_change_done_cb(esb_channel_change_done_cb_t cb);
 
-/* Optional: called when a tracker confirms a remote PONG flag (event_handler). */
-typedef void (*esb_remote_confirm_cb_t)(uint8_t tracker_id, uint8_t flag);
+/* Optional: called when a tracker confirms a remote PONG flag (event_handler).
+ * token is the receiver-local HID subscriber, or zero if unowned. */
+typedef void (*esb_remote_confirm_cb_t)(uint8_t tracker_id, uint8_t flag, uint16_t token);
+#if defined(CONFIG_RELAY)
+/* Caller holds irq_lock. Remaining NORMAL-only interval for this target mask. */
+uint32_t esb_reserved_pong_ms(uint32_t targets);
+#endif
 void esb_set_remote_confirm_cb(esb_remote_confirm_cb_t cb);
 
 // Local receiver channel management
 int esb_set_receiver_channel(uint8_t channel); // Set local home, errno on failure
 int esb_clear_receiver_channel(void);         // Restore default local home
-/* Nonreentrant radio gate. Begin/end do not stop/restore hardware. Active transfer
- * predicates retain exclusion after their admission owner releases this gate. */
+/* Nonreentrant radio gate, available only after boot RX succeeds. Begin/end
+ * do not stop/restore hardware. Active transfer predicates retain exclusion
+ * after their admission owner releases this gate. */
 bool esb_channel_is_busy(void);
 int esb_radio_operation_begin(void);
-int esb_radio_collection_begin(void); /* Admission for replacing an existing raw session */
+/* OTA claims the gate even while collection is active. */
+int esb_radio_tracker_ota_begin(void);
+#ifdef CONFIG_DATA_COLLECT
+/* Start on the native layout for a paired slot, or all paired slots with UINT8_MAX. */
+int esb_start_collection(uint8_t tracker_id, uint8_t rate_hz);
+/* Owner-held after validating BEGIN; offline members keep their pending OFF. */
+int esb_ota_stop_collection(void);
+#else
+static inline int esb_ota_stop_collection(void) { return 0; }
+#endif
+/* USB flash-only recovery may reserve the gate after a safe startup failure. */
+int esb_radio_self_ota_begin(void);
 void esb_radio_operation_end(void);
 int esb_radio_operation_stop(void);
 /* Owner-held checked PTX/PRX teardown. Failure latches the radio owner fault. */
@@ -280,15 +327,33 @@ bool esb_pairing_is_active(void);
 int esb_auto_channel_request(uint8_t channel, uint8_t expected_home, uint32_t generation);
 uint8_t esb_get_receiver_channel(void);         // Get current receiver RF channel (returns 0xFF if default)
 
-// Convenience wrappers for specific commands
-static inline void esb_request_tracker_shutdown(uint8_t tracker_id)
-{
-	esb_send_remote_command(tracker_id, ESB_PONG_FLAG_SHUTDOWN);
-}
-
 static inline void esb_request_all_shutdown(void)
 {
 	esb_send_remote_command_all(ESB_PONG_FLAG_SHUTDOWN);
 }
+
+/* Peer relay coordinator (relay_coord.c). */
+#if defined(CONFIG_RELAY)
+#define ESB_RELAY_OTA_BEGIN_HOLD_MS 20000U
+#define ESB_RELAY_OTA_COOLDOWN_MS   20000U
+
+void esb_relay_set_mode(enum relay_mode mode);
+/* Suspend peer relay for firmware-info query while preserving query lease protection. */
+void esb_relay_ota_query(void);
+/* Suspend peer relay for active OTA (ISR-safe); restores user mode once OTA + hold end. */
+void esb_relay_ota_suspend(uint32_t hold_ms);
+/* Yield briefly (thread context) if an ephemeral relay control TX holds the radio. */
+void esb_relay_ota_wait_control_tx(void);
+/* Hold native TDMA across inter-batch gaps and tracker reboots after OTA ends. */
+void esb_relay_ota_end(void);
+/* Test hook: drop percent% of id's direct uplink (pose and PINGs). */
+void esb_relay_block(uint8_t id, uint8_t percent);
+bool esb_relay_block_mask(uint16_t mask, uint8_t seconds);
+void esb_relay_layout_print(void);
+int esb_relay_layout_set(const char *name, uint16_t value);
+void esb_relay_print_status(void);
+void esb_relay_print_diagnostics(void);
+void esb_relay_print_pool(void);
+#endif
 
 #endif

@@ -73,35 +73,48 @@ size_t parse_args(char *str, char *argv[], size_t size)
 	return argc;
 }
 
-int32_t parse_i32(const char *str, uint8_t base)
-{
-	long long res = strtoll(str, NULL, base);
-
-	if (res < INT32_MIN) {
-		res = INT32_MIN;
-		errno = ERANGE;
-	}
-	if (res > INT32_MAX) {
-		res = INT32_MAX;
-		errno = ERANGE;
-	}
-
-	return (int32_t)res;
-}
-
-uint32_t parse_u32(const char *str, uint8_t base)
-{
-	unsigned long long res = strtoull(str, NULL, base);
-
-	if (res > UINT32_MAX) {
-		res = UINT32_MAX;
-		errno = ERANGE;
-	}
-
-	return (uint32_t)res;
-}
-
 uint64_t parse_u64(const char *str, uint8_t base)
 {
 	return strtoull(str, NULL, base);
+}
+
+bool parse_long_bounded(const char *str, long minimum, long maximum, long *value)
+{
+	if (str == NULL || *str == '\0' || isspace((unsigned char)*str)) {
+		return false;
+	}
+	char *end;
+	errno = 0;
+	long parsed = strtol(str, &end, 10);
+	if (end == str || *end != '\0' || errno == ERANGE || parsed < minimum || parsed > maximum) {
+		return false;
+	}
+	*value = parsed;
+	return true;
+}
+
+bool parse_double_triplet(const char *str, double values[3])
+{
+	if (str == NULL) {
+		return false;
+	}
+	for (size_t i = 0; i < 3; i++) {
+		if (*str == '\0' || isspace((unsigned char)*str)) {
+			return false;
+		}
+		char *end;
+		errno = 0;
+		double parsed = strtod(str, &end);
+		uint64_t bits;
+		memcpy(&bits, &parsed, sizeof(bits));
+		/* Keep fast-math from folding away the exponent check. */
+		volatile uint64_t raw_bits = bits;
+		if (end == str || errno == ERANGE || ((raw_bits >> 52) & 0x7ffU) == 0x7ffU ||
+		    *end != (i < 2 ? ',' : '\0')) {
+			return false;
+		}
+		values[i] = parsed;
+		str = end + (i < 2);
+	}
+	return true;
 }
