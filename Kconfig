@@ -108,6 +108,19 @@ config PAIRING_TIMEOUT
         Default is 300 seconds (5 minutes).
         Set to 0 to disable timeout.
 
+config RECEIVER_OTA_RAM_ENGINE
+    bool "In-place receiver self-OTA through a RAM engine"
+    default y if SOC_NRF52833 && BUILD_OUTPUT_UF2 && !BOOTLOADER_MCUBOOT
+    depends on SOC_SERIES_NRF52 && !BOOTLOADER_MCUBOOT
+    help
+        Write the new image over the running application from a RAM-resident
+        engine that serves the HID endpoints directly, instead of staging it
+        in the upper half of the application partition. The image may use the
+        whole application partition. The engine then rewrites the bootloader
+        settings page, so the UF2 bootloader must not write-protect it
+        (0.11.1 or later). An interrupted transfer leaves the receiver in its
+        UF2 bootloader.
+
 config DATA_COLLECT
     bool "Enable raw sensor data collection interface"
     default n
@@ -154,20 +167,156 @@ config SLIMEVR_USB_DEVICE_MAX_POWER
     help
         USB bMaxPower value in 2 mA units.
 
+config RECEIVER_HID_CONSOLE
+    def_bool y
+    depends on USBD_HID_SUPPORT && $(dt_nodelabel_enabled,hid_dev_console)
+    select LOG_OUTPUT if LOG
+    select LOG_BACKEND_SUPPORTS_FORMAT_TIMESTAMP if LOG
+    help
+        Expose the receiver CLI console and Zephyr log stream on hid_dev_console.
+
+config RECEIVER_HID_CONSOLE_TX_BUF_SIZE
+    int "HID console live TX ring buffer size (bytes)"
+    depends on RECEIVER_HID_CONSOLE
+    range 512 8192
+    default 2048 if SOC_NRF52833
+    default 4096
+    help
+        Capacity in bytes of the live log TX ring for hid_dev_console.
+
 menu "TDMA diagnostics"
 
 config TDMA_DIAGNOSTICS
     bool "Compile in TDMA/RF phase diagnostics"
     default n
     help
-        Per-tracker phase/RSSI histograms, sync bookkeeping counters
-        (ping_rej, extrap_skip) and the console health snapshot.
-        Disable for production builds: reclaims ~25 KB RAM and removes
-        per-packet histogram work from the radio event path. TDMA
-        scheduling and PING/PONG clock sync stay fully functional
-        without this option; only the measurement instrumentation is
-        removed at compile time.
+        Per-tracker phase/RSSI histograms, arrival phase checks, PING
+        bias/skew and rejection tracking, the TDMA Stats phase warning,
+        and the console health snapshot.
+        Disable for production builds to remove diagnostic timestamps,
+        phase accounting and warning calculations from the radio paths.
+        TDMA scheduling, membership, loss control, PING/PONG clock sync
+        and ordinary packet statistics stay functional without this
+        option; only measurement instrumentation is removed.
 
 endmenu
 
+# App defaults must precede the SDK defaults.
+# With RTT in its own section at the RAM start, MPU alignment of the relay
+# RAM functions adds about 15 KB of padding. RTT stays enabled either way.
+choice SEGGER_RTT_SECTION
+    default SEGGER_RTT_SECTION_NONE if RELAY
+endchoice
+
+# The `relay` console dump goes through the deferred log buffer and loses its
+# first lines at 4 KB with 11 trackers. Builds without relay keep 4 KB.
+config LOG_BUFFER_SIZE
+    default 16384 if RELAY && !SOC_NRF52833
+    default 4096
+
 source "Kconfig.zephyr"
+
+config RELAY
+    bool "Receiver-coordinated peer relay"
+    default y if SRAM_SIZE >= 128 && !(SOC_NRF52833 && DATA_COLLECT_HID)
+    depends on ESB_HAS_PRX_TX && ESB_HAS_RX_METADATA
+    select ESB_PRX_TX
+    select ESB_RX_METADATA
+    help
+        Receiver-coordinated peer relay. On by default wherever the SDK
+        supports it; the runtime relay mode (auto/force/off, default auto)
+        controls it. The SDK PRX TX API is nRF52-only for now; nRF54L
+        receivers (DPPI, GRTC) are WIP. On nRF52833, CDC DataCollect shares
+        its buffer with OTA, so relay defaults on. HID DataCollect keeps a
+        separate FIFO and defaults to relay off.
+
+if RELAY
+
+config RELAY_RAMFUNC
+    bool "Run relay freeze and repeat code from RAM"
+    default n if SOC_NRF52833
+    default y
+
+config RELAY_FRAME_LEDGER
+    bool "Relay frame ledger"
+    depends on LOG_MODE_DEFERRED
+    help
+        Send per-frame relay events for one tracker ID to the deferred log.
+        This diagnostic can affect radio timing.
+
+config RELAY_FRAME_LEDGER_TRACKER
+    int "Tracker ID to log"
+    depends on RELAY_FRAME_LEDGER
+    range 0 15
+    default 0
+
+config RELAY_RESCUE_DIAGNOSTICS
+    bool "Rescue candidate eligibility ledger"
+    default n
+    depends on RELAY_FRAME_LEDGER
+
+config RELAY_CYCLE_DIAGNOSTICS
+    bool "Detailed relay CPU cycle diagnostics"
+    depends on CPU_CORTEX_M_HAS_DWT
+    default n
+    help
+        Measure relay processing with DWT. Production omits these probes.
+
+config RELAY_IRQ_DIAGNOSTICS
+    bool "Whole relay IRQ lock duration probes"
+    depends on CPU_CORTEX_M_HAS_DWT
+    default n
+    help
+        Diagnostic-only DWT maxima for complete source or coordinator locks.
+        Retains all production guards. Never enable for acceptance images.
+
+config RELAY_RUNTIME_LAYOUT
+    bool
+    default y
+
+config RELAY_MAX_TRACKERS
+    int "Maximum private relay members"
+    range 1 16
+    default 16
+
+config RELAY_MAX_REPAIRS
+    int "Maximum ordinary repair slots"
+    range 1 5
+    default 5
+
+config RELAY_REPAIR_FLOOR
+    int "Minimum ordinary repair slots (experimental below ceiling)"
+    range 0 RELAY_MAX_REPAIRS
+    default RELAY_MAX_REPAIRS
+    help
+      Equal to the ceiling selects production static repair. Lower values
+      explicitly opt into experimental on-demand repair.
+
+config RELAY_EXPERIMENTAL_SLOT_15
+    bool "Allow experimental 15-tick relay slots"
+    default n
+
+config RELAY_SLOT_TICKS
+    int "Private relay slot width"
+    range 15 16 if RELAY_EXPERIMENTAL_SLOT_15
+    range 16 16 if !RELAY_EXPERIMENTAL_SLOT_15
+    default 16
+
+config RELAY_TPS_MAX
+    int "Private relay TPS cap"
+    range 1 32768
+    default 120
+
+config RELAY_TPS_MIN
+    int "TPS target held by shrinking repair slots"
+    range 1 RELAY_TPS_MAX
+    default RELAY_TPS_MAX
+
+config RELAY_FORCE_FULL_FLEET_PLAN
+    bool "Plan control frame at the full-fleet lead"
+    default n
+    help
+        Exercise live direct-slot planning even with a partially populated fleet.
+        Applies to every runtime layout when enabled.
+
+endif # RELAY

@@ -3,12 +3,21 @@
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+sys.path.insert(0, str(HERE.parent / "harness"))
+from c_extract import esb_sources, extract_define, extract_function
 source = (ROOT / "src/connection/rssi_scan.c").read_text()
 source = re.sub(r"^#include[^\n]*\n", "", source, flags=re.M)
+header = (ROOT / "src/connection/esb.h").read_text()
+source = '\n'.join((
+    extract_define(header, 'ESB_RF_CHANNEL_DEFAULT'),
+    extract_function(esb_sources(ROOT), 'esb_rf_channel_resolve'),
+    source,
+))
 fixture = (HERE / "rssi_fixture.c").read_text().replace("/* ACTUAL_SOURCE */", source)
 with tempfile.TemporaryDirectory(prefix="rssi-events-") as tmp:
     path = Path(tmp)

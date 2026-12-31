@@ -21,14 +21,32 @@
 	THE SOFTWARE.
 */
 #include "console_send.h"
+#include "parse_args.h"
 
 #include "rcv_cmd.h"
 
-#include <stdlib.h>
 #include <string.h>
 #include <zephyr/sys/printk.h>
 
 #define SENS_AUTO_MAX_REVOLUTIONS 100
+
+static bool sens_quantize(double value, int16_t *encoded)
+{
+	double scaled = value * 100.0;
+	if (scaled < INT16_MIN - 0.5 || scaled >= INT16_MAX + 0.5) {
+		return false;
+	}
+	/* Match the HID tool's nearest rounding, with ties to even. */
+	int32_t whole = (int32_t)scaled;
+	double fraction = scaled - whole;
+	if (fraction > 0.5 || (fraction == 0.5 && whole % 2 != 0)) {
+		whole++;
+	} else if (fraction < -0.5 || (fraction == -0.5 && whole % 2 != 0)) {
+		whole--;
+	}
+	*encoded = (int16_t)whole;
+	return true;
+}
 
 static void console_send_flag(bool target_all, uint8_t tracker_id, uint8_t flag, const char *name)
 {
@@ -40,28 +58,29 @@ static void console_send_flag(bool target_all, uint8_t tracker_id, uint8_t flag,
 		} else {
 			printk("%s request sent to tracker %d\n", name, tracker_id);
 		}
+	} else if (target_all && st == RCV_HID_ST_ENOENT) {
+		printk("%s request not queued: no active trackers\n", name);
 	} else {
 		printk("%s failed: status %u\n", name, st);
 	}
 }
 
+void console_print_send_help(void)
+{
+	printk("  send <id|all> <command>\n"
+	       "    shutdown, reboot, clear, dfu [ota], ping, meow, scan, fusion\n"
+	       "    calibrate [acc], mag <on|off|clear|cal|auto on|auto off|hold on|hold off>\n"
+	       "    sens <x,y,z|reset|auto <x|y|z> [revolutions]>\n"
+	       "    reset <zro|acc|bat|mag|tcal|fusion>, tdma <on|off>, test <on [tps]|off>\n"
+	       "    tcal <on|off|auto on|auto off|boot on|boot off|clear|heat start>\n"
+	       "    wom enter, wom timeout [minutes]\n"
+	       "  send all channel <0-100>, send all clearchannel\n");
+}
+
 void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *arg5)
 {
 	if (!arg || !arg2) {
-		printk("Usage: send <id|all> <command>\n");
-		printk("Examples:\n");
-		printk("  send 0 shutdown      - Shutdown tracker 0\n");
-		printk("  send all shutdown    - Shutdown all active trackers\n");
-		printk("  send 1 calibrate     - Zero-bias calibration on tracker 1\n");
-		printk("  send 1 calibrate acc - Accelerometer calibration (18 orientations)\n");
-		printk("  send all meow        - Make all active trackers meow\n");
-		printk("  send 2 reboot        - Reboot tracker 2\n");
-		printk("  send 3 clear         - Clear pairing on tracker 3\n");
-		printk("  send all dfu         - Enter DFU mode on all active trackers\n");
-		printk(
-			"Available commands: shutdown, calibrate [acc], meow, scan, mag, reboot, clear, dfu, sens, "
-			"reset, ping, tcal, tdma, test, wom enter, wom timeout [minutes]\n"
-		);
+		console_print_send_help();
 		return;
 	}
 
@@ -69,10 +88,8 @@ void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *ar
 	uint8_t tracker_id = 0;
 
 	if (!target_all) {
-		char *endptr;
-		long id = strtol(arg, &endptr, 10);
-
-		if (*endptr != '\0' || id < 0 || id > 255) {
+		long id;
+		if (!parse_long_bounded(arg, 0, 255, &id)) {
 			printk("Invalid tracker ID. Use a number (0-255) or 'all'\n");
 			return;
 		}
@@ -88,21 +105,13 @@ void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *ar
 		}
 		uint32_t minutes = enter ? ESB_WOM_ENTER : 0;
 		if (arg4) {
-			if (!*arg4) {
+			long value;
+			if (*arg4 < '0' || *arg4 > '9' ||
+			    !parse_long_bounded(arg4, 0, 35791, &value)) {
 				printk("Minutes must be an integer from 0 to 35791 (0 restores firmware default)\n");
 				return;
 			}
-			for (const char *p = arg4; *p; p++) {
-				if (*p < '0' || *p > '9' || minutes > 35791) {
-					printk("Minutes must be an integer from 0 to 35791 (0 restores firmware default)\n");
-					return;
-				}
-				minutes = minutes * 10 + (uint32_t)(*p - '0');
-			}
-			if (minutes > 35791) {
-				printk("Minutes must be an integer from 0 to 35791 (0 restores firmware default)\n");
-				return;
-			}
+			minutes = (uint32_t)value;
 			if (minutes == 0) {
 				minutes = ESB_WOM_TIMEOUT_CLEAR;
 			}
@@ -242,10 +251,8 @@ void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *ar
 			return;
 		}
 
-		char *endptr;
-		long channel = strtol(arg3, &endptr, 10);
-
-		if (*endptr != '\0' || channel < 0 || channel > 100) {
+		long channel;
+		if (!parse_long_bounded(arg3, 0, 100, &channel)) {
 			printk("Invalid channel. Must be a number between 0 and 100.\n");
 			return;
 		}
@@ -258,6 +265,8 @@ void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *ar
 		uint8_t st = rcv_cmd_tracker_channel_all((uint8_t)channel);
 		if (st == RCV_HID_ST_STARTED || st == RCV_HID_ST_OK) {
 			printk("Setting RF channel to %d for all active trackers and receiver\n", (int)channel);
+		} else {
+			printk("Channel change failed: status %u\n", st);
 		}
 		return;
 	} else if (strcmp(arg2, "clearchannel") == 0) {
@@ -269,6 +278,8 @@ void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *ar
 		uint8_t st = rcv_cmd_tracker_channel_clear_all();
 		if (st == RCV_HID_ST_STARTED || st == RCV_HID_ST_OK) {
 			printk("Clearing RF channel for all active trackers and receiver\n");
+		} else {
+			printk("Clear channel failed: status %u\n", st);
 		}
 		return;
 	} else if (strcmp(arg2, "sens") == 0) {
@@ -309,9 +320,8 @@ void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *ar
 
 			uint16_t revolutions = 0;
 			if (arg5 && *arg5) {
-				char *endptr;
-				long value = strtol(arg5, &endptr, 10);
-				if (*endptr != '\0' || value < 1 || value > SENS_AUTO_MAX_REVOLUTIONS) {
+				long value;
+				if (!parse_long_bounded(arg5, 1, SENS_AUTO_MAX_REVOLUTIONS, &value)) {
 					printk("Invalid revolutions '%s'. Use 1 to %u.\n", arg5, SENS_AUTO_MAX_REVOLUTIONS);
 					return;
 				}
@@ -349,45 +359,46 @@ void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *ar
 						revolutions
 					);
 				}
+			} else if (target_all && st == RCV_HID_ST_ENOENT) {
+				printk("Sens auto request not queued: no active trackers\n");
 			} else if (!target_all) {
 				printk("Sens auto request not queued: tracker %d is not active or invalid\n", tracker_id);
+			} else {
+				printk("Sens auto failed: status %u\n", st);
 			}
 		} else {
-			char *token;
-			char *endptr;
-			int token_count = 0;
-			float values[3];
+			double values[3];
 
-			token = strtok(arg3, ",");
-			while (token != NULL && token_count < 3) {
-				values[token_count] = strtof(token, &endptr);
-				if (token == endptr || *endptr != '\0') {
-					printk("Invalid float value: %s\n", token);
-					break;
-				}
-				token_count++;
-				token = strtok(NULL, ",");
-			}
-
-			if (token_count == 3) {
-				uint8_t tid = target_all ? RCV_HID_TARGET_ALL : tracker_id;
-				if (rcv_cmd_remote_sens_set(tid, values[0], values[1], values[2]) == RCV_HID_ST_QUEUED) {
-					if (target_all) {
-						printk(
-							"Sens set (%.2f,%.2f,%.2f) request sent to all active trackers\n",
-							(double)values[0],
-							(double)values[1],
-							(double)values[2]
-						);
-					} else {
-						printk(
-							"Sens set (%.2f,%.2f,%.2f) request sent to tracker %d\n",
-							(double)values[0],
-							(double)values[1],
-							(double)values[2],
-							tracker_id
-						);
+			if (!arg4 && !arg5 && parse_double_triplet(arg3, values)) {
+				int16_t encoded[3];
+				for (size_t i = 0; i < 3; i++) {
+					if (!sens_quantize(values[i], &encoded[i])) {
+						printk("Sens set values must round to between -327.68 and 327.67\n");
+						return;
 					}
+				}
+				uint8_t tid = target_all ? RCV_HID_TARGET_ALL : tracker_id;
+				uint32_t overridden;
+				uint8_t st = rcv_cmd_remote_sens_set(tid, encoded[0], encoded[1], encoded[2], &overridden);
+				if (st == RCV_HID_ST_QUEUED) {
+					double x = encoded[0] / 100.0, y = encoded[1] / 100.0, z = encoded[2] / 100.0;
+					if (target_all && overridden) {
+						printk("Sens set (%.2f,%.2f,%.2f) queued; skipped trackers with newer requests (mask 0x%04X)\n",
+						       x, y, z, (unsigned)overridden);
+					} else if (target_all) {
+						printk("Sens set (%.2f,%.2f,%.2f) queued for all active trackers\n", x, y, z);
+					} else {
+						printk("Sens set (%.2f,%.2f,%.2f) queued for tracker %u\n", x, y, z, tracker_id);
+					}
+				} else if (overridden) {
+					printk("Sens set not queued: newer requests for active trackers (mask 0x%04X)\n",
+					       (unsigned)overridden);
+				} else if (target_all && st == RCV_HID_ST_ENOENT) {
+					printk("Sens set request not queued: no active trackers\n");
+				} else if (target_all && st == RCV_HID_ST_EBUSY) {
+					printk("Sens set not queued: another all-target scan is in progress\n");
+				} else {
+					printk("Sens set failed: status %u\n", st);
 				}
 			} else {
 				printk("Error: Invalid format. Use: sens <x>,<y>,<z> or sens reset\n");
@@ -540,9 +551,8 @@ void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *ar
 			 * before the tracker sees the flag. */
 			uint16_t tps = 0;
 			if (arg4 && *arg4) {
-				char *endptr;
-				long v = strtol(arg4, &endptr, 10);
-				if (*endptr != '\0' || v < 0 || v > 1000) {
+				long v;
+				if (!parse_long_bounded(arg4, 0, 1000, &v)) {
 					printk("Invalid TPS. Must be 0-1000 (0 = default).\n");
 					return;
 				}
@@ -564,7 +574,7 @@ void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *ar
 						tps == 0 ? ", built-in default" : ""
 					);
 				}
-			} else if (st == RCV_HID_ST_ENOENT) {
+			} else if (target_all && st == RCV_HID_ST_ENOENT) {
 				printk("Test mode enable failed: no active trackers\n");
 			} else {
 				printk("Test mode enable failed: status %u\n", st);
@@ -577,7 +587,7 @@ void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *ar
 				} else {
 					printk("Test mode disable sent to tracker %d\n", tracker_id);
 				}
-			} else if (st == RCV_HID_ST_ENOENT) {
+			} else if (target_all && st == RCV_HID_ST_ENOENT) {
 				printk("Test mode disable failed: no active trackers\n");
 			} else {
 				printk("Test mode disable failed: status %u\n", st);
@@ -592,10 +602,6 @@ void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *ar
 		console_send_flag(target_all, tracker_id, cmd_flag, cmd_name);
 	} else {
 		printk("Unknown command: %s\n", arg2);
-		printk(
-			"Available commands: shutdown, calibrate [acc], meow, scan, mag, reboot, clear, dfu [ota], "
-			"fusion, sens, "
-			"reset, ping, tcal, tdma, test\n"
-		);
+		console_print_send_help();
 	}
 }

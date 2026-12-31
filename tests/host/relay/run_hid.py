@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Compare HID bytes constructed by the direct and relay RX handlers.
+The recording writer accepts every packet. run_deferred.py exercises queue
+admission and retry under backpressure."""
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "harness"))
+from c_extract import esb_sources, extract_declaration, extract_function, extract_struct
+from relay_support import SYNC_REPORT_INCLUDE
+
+SRC = HERE.parents[2] / "src"
+esb = esb_sources(HERE.parents[2], relay=True)
+esb_h = (SRC / "connection/esb.h").read_text()
+constants = "\n".join(re.findall(r"^#define ESB_(?:PING|PONG|COMPOSITE)\w*[^\n]*", esb_h, re.MULTILINE))
+relay_state = "\n".join(extract_declaration(esb, name) for name in (
+    "relay_block_id", "relay_block_percent", "relay_block_mask", "relay_block_deadline", "relay_rx_stats",
+))
+
+PRELUDE = r'''
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define MAX_TRACKERS 16
+#define MIN(a,b) ((a)<(b)?(a):(b))
+#define MAX(a,b) ((a)>(b)?(a):(b))
+#define BIT(n) (1U<<(n))
+#define ARG_UNUSED(a) ((void)(a))
+#define LOG_DBG(...) ((void)0)
+#define LOG_INF(...) ((void)0)
+#define LOG_WRN(...) ((void)0)
+#define LOG_ERR(...) ((void)0)
+typedef long atomic_t;
+typedef long atomic_val_t;
+static inline long atomic_get(const atomic_t *a) { return *a; }
+static inline void atomic_set(atomic_t *a, long v) { *a = v; }
+static inline void atomic_and(atomic_t *a, long v) { *a &= v; }
+static inline unsigned irq_lock(void) { return 0; }
+static inline void irq_unlock(unsigned k) { (void)k; }
+static uint32_t host_now = 1000;
+static inline int64_t k_uptime_get(void) { return host_now; }
+static inline uint32_t k_uptime_get_32(void) { return host_now; }
+struct esb_payload { uint8_t length; uint8_t pipe; int8_t rssi; uint8_t noack; uint8_t pid; uint8_t data[72]; };
+#include "tracker_event_protocol.h"
+#include "relay_protocol.h"
+#include "../frame_ledger.h"
+#include "relay_coord.h"
+static uint32_t tdma_active_mask;
+static uint8_t relay_profile;
+static uint32_t relay_session;
+static struct relay_control relay_grants;
+static uint32_t relay_frame_anchor, relay_start_anchor;
+static uint32_t relay_origin, relay_receipt_frame[3], relay_direct_start;
+static uint16_t relay_receipts[3];
+static bool relay_direct_pose;
+static uint8_t stored_trackers = 8;
+static atomic_t test_all_state_valid;
+static atomic_t test_all_confirmed_mask;
+static atomic_t test_all_ready_after_ms[MAX_TRACKERS];
+#define TEST_ALL_JOIN_CONFIG_GRACE_MS 1500
+#define TPS_CALCULATION_INTERVAL_MS 1000
+enum tdma_shadow_evidence { TDMA_SHADOW_EVIDENCE_PING, TDMA_SHADOW_EVIDENCE_DATA };
+static uint32_t shadow_seen;
+static void tdma_shadow_observe(uint8_t id, enum tdma_shadow_evidence e) { (void)e; shadow_seen |= 1U << id; }
+static uint32_t decision_ready_mask, decision_fence_mask;
+static void decision_accept(uint8_t id, uint8_t gaps) { (void)id; (void)gaps; }
+static bool tracker_events_receive(const uint8_t *p, size_t n, uint32_t now) { (void)p; (void)n; (void)now; return true; }
+struct hid_record { uint8_t pkt[16]; uint8_t rssi; };
+static struct hid_record hid_out[32];
+static int hid_count;
+static bool hid_try_write_packet_n(const uint8_t *data, uint8_t rssi)
+{
+	memcpy(hid_out[hid_count].pkt, data, 16);
+	hid_out[hid_count].rssi = rssi;
+	hid_count++;
+	return true;
+}
+#define hid_try_write_status_continuation(data) hid_try_write_packet_n(data, 0)
+#define relay_hid_packet esb_forward_tracker_packet
+#define relay_defer_capture relay_coord_capture
+static struct relay_coord relay_coord;
+'''
+
+
+def main():
+    parts = [
+        PRELUDE, SYNC_REPORT_INCLUDE, constants,
+        extract_struct(esb, "packet_stats"),
+        extract_struct(esb, "tracker_slot"),
+        extract_declaration(esb, "tracker_slots"),
+        relay_state,
+        extract_struct(esb, "composite_result"),
+    ]
+    parts.append('static void esb_echo_sens_cal(const uint8_t *data) { (void)data; }\n')
+    parts.extend(extract_function(esb, name) for name in (
+        "packet_stats_refresh", "packet_stats_count", "check_packet_sequence",
+        "relay_multi_blocked", "relay_block_would_drop", "relay_block_drop",
+        "relay_host_stats_publish", "relay_sequence_check", "relay_take_caps",
+        "composite_body_length", "esb_forward_tracker_packet", "composite_validate",
+        "esb_execute_composite", "esb_receive_composite", "esb_receive_normal",
+        "esb_receive_repair", "esb_receive_peer_report",
+    ))
+    parts.append((HERE / "hid_cases.c").read_text())
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp) / "hid.c"
+        source.write_text("\n".join(parts))
+        exe = Path(tmp) / "hid"
+        cc = shlex.split(os.environ.get("CC", "cc"))
+        cmd = cc + ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-variable",
+                    "-Wno-unused-parameter", "-g", "-O1", "-fsanitize=address,undefined",
+                    "-I", str(SRC / "connection"), str(source), str(SRC / "connection/relay_coord.c"), "-o", str(exe)]
+        subprocess.run(cmd, check=True)
+        subprocess.run([str(exe)], check=True)
+
+
+if __name__ == "__main__":
+    main()

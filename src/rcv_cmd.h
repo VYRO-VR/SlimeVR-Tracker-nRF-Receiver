@@ -11,6 +11,14 @@
 
 #include "rcv_hid_cmd.h"
 
+struct k_work;
+int rcv_cmd_submit_button_work(struct k_work *work);
+
+#if defined(CONFIG_RELAY)
+/* Called once per new stage under irq_lock. */
+void rcv_cmd_hid_stage_started(void);
+#endif
+
 /* Shared command core used by console and HID. Status codes match RCV_HID_ST_*. */
 
 uint8_t rcv_cmd_pair(uint8_t count);
@@ -50,8 +58,8 @@ uint8_t rcv_cmd_remote_test_off(uint8_t target_id);
  * Shares the HID remote job; all targets uses the active-tracker scan. */
 uint8_t rcv_cmd_remote_wom_command(uint8_t target_id, uint16_t minutes);
 
-/* sens set / sens auto helpers */
-uint8_t rcv_cmd_remote_sens_set(uint8_t target_id, float x, float y, float z);
+/* Signed hundredths, as transmitted. ALL also reports the active slots skipped for newer requests. */
+uint8_t rcv_cmd_remote_sens_set(uint8_t target_id, int16_t x, int16_t y, int16_t z, uint32_t *overridden);
 uint8_t rcv_cmd_remote_sens_auto(uint8_t target_id, uint8_t axis, uint16_t revolutions);
 
 /*

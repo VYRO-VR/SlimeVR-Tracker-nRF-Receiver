@@ -22,26 +22,20 @@
 */
 #include "usb.h"
 #include "console.h"
+#include "data_collect.h"
 
 #include <hal/nrf_power.h>
 #include <zephyr/kernel.h>
 #include <zephyr/sys/atomic.h>
 #include <zephyr/usb/usb_ch9.h>
 #include <zephyr/usb/usbd.h>
+#if defined(CONFIG_UART_CONSOLE) && defined(CONFIG_USBD_CDC_ACM_CLASS)
 #include <zephyr/drivers/uart.h>
+#endif
 
 #include <zephyr/logging/log_ctrl.h>
 #include "system/system.h"
 #include "system/status.h"
-#include "thread_priority.h"
-
-#define DFU_EXISTS (CONFIG_BUILD_OUTPUT_UF2 || CONFIG_BOARD_HAS_NRF5_BOOTLOADER || CONFIG_BOOTLOADER_MCUBOOT)
-#define ADAFRUIT_DFU_MAGIC_SERIAL_ONLY_RESET 0x4E
-
-static void usb_ctrl_thread(void);
-static int64_t usb_start_time_ms;
-static K_SEM_DEFINE(usb_ctrl_start_sem, 0, 1);
-static K_MUTEX_DEFINE(usb_serial_transition_lock);
 
 LOG_MODULE_REGISTER(usb, LOG_LEVEL_INF);
 
@@ -107,28 +101,34 @@ USBD_DESC_CONFIG_DEFINE(slimevr_fs_cfg_desc, "FS Configuration");
 USBD_CONFIGURATION_DEFINE(slimevr_fs_config, 0, CONFIG_SLIMEVR_USB_DEVICE_MAX_POWER,
 			  &slimevr_fs_cfg_desc);
 
-static bool usb_enabled;
+#define ADAFRUIT_DFU_MAGIC_SERIAL_ONLY_RESET 0x4E
+#if defined(CONFIG_UART_CONSOLE) && defined(CONFIG_USBD_CDC_ACM_CLASS)
+#define USB_CONSOLE_IS_CDC DT_NODE_HAS_COMPAT(DT_CHOSEN(zephyr_console), zephyr_cdc_acm_uart)
+#else
+#define USB_CONSOLE_IS_CDC 0
+#endif
+
+static K_MUTEX_DEFINE(usb_serial_transition_lock);
+static atomic_t usb_enabled;
 static atomic_t usb_configured;
-static atomic_t usb_config_epoch;
+static bool usb_enabling;
+static bool usb_vbus_removed;
 static receiver_usb_state_cb_t receiver_usb_state_callback;
-
-static void receiver_usb_set_configured(bool configured)
-{
-	bool was_configured = atomic_get(&usb_configured) != 0;
-
-	if (was_configured != configured) {
-		atomic_inc(&usb_config_epoch);
-	}
-	atomic_set(&usb_configured, configured ? 1 : 0);
-
-	if (receiver_usb_state_callback != NULL) {
-		receiver_usb_state_callback(configured);
-	}
-}
+#if DFU_EXISTS
+static int64_t usb_start_time_ms;
+static bool button_checked;
+static bool button_raw_recheck_pending;
+#endif
+#if USB_CONSOLE_IS_CDC
+static const struct device *const dev_console = DEVICE_DT_GET(DT_CHOSEN(zephyr_console));
+#if ADAFRUIT_BOOTLOADER
+static bool dtr_was_high;
+#endif
+#endif
 
 bool receiver_usb_is_enabled(void)
 {
-	return usb_enabled;
+	return atomic_get(&usb_enabled) != 0;
 }
 
 bool receiver_usb_is_configured(void)
@@ -190,10 +190,13 @@ static int usbd_setup(usbd_msg_cb_t msg_cb)
 	if (IS_ENABLED(CONFIG_USBD_CDC_ACM_CLASS)) {
 		ret = usbd_device_set_code_triple(&slimevr_usbd, USBD_SPEED_FS,
 						  USB_BCC_MISCELLANEOUS, 0x02, 0x01);
-		if (ret != 0) {
-			LOG_ERR("Failed to set USB code triple: %d", ret);
-			return ret;
-		}
+	} else {
+		ret = usbd_device_set_code_triple(&slimevr_usbd, USBD_SPEED_FS,
+						  0, 0, 0);
+	}
+	if (ret != 0) {
+		LOG_ERR("Failed to set USB code triple: %d", ret);
+		return ret;
 	}
 
 	ret = usbd_msg_register_cb(&slimevr_usbd, msg_cb);
@@ -219,71 +222,119 @@ static bool usb_vbus_present(void)
 #endif
 }
 
-static int usb_enable_device(struct usbd_context *ctx)
+static int usb_enable_device(struct usbd_context *ctx, bool vbus_ready)
 {
-	if (usb_enabled) {
+	k_mutex_lock(&usb_serial_transition_lock, K_FOREVER);
+	if (vbus_ready) {
+		usb_vbus_removed = false;
+	}
+	if (usb_vbus_removed || usb_enabling || receiver_usb_is_enabled()) {
+		k_mutex_unlock(&usb_serial_transition_lock);
 		return 0;
 	}
+	usb_enabling = true;
+	k_mutex_unlock(&usb_serial_transition_lock);
 
+	/* Configuration and VBUS callbacks can run before usbd_enable returns. */
 	int ret = usbd_enable(ctx);
-
 	if (ret == -EALREADY) {
-		usb_enabled = true;
-		return 0;
+		ret = 0;
 	}
 
-	if (ret == 0) {
-		receiver_usb_set_configured(false);
-		usb_enabled = true;
+	k_mutex_lock(&usb_serial_transition_lock, K_FOREVER);
+	usb_enabling = false;
+	atomic_set(&usb_enabled, ret == 0 && !usb_vbus_removed);
+	k_mutex_unlock(&usb_serial_transition_lock);
+	if (ret != 0) {
+		LOG_ERR("Failed to enable USB device: %d", ret);
 	}
-
 	return ret;
 }
 
-static void usb_close_serial(bool invalidate)
+#if USB_CONSOLE_IS_CDC
+static void usb_close_serial_locked(bool invalidate)
 {
-	k_mutex_lock(&usb_serial_transition_lock, K_FOREVER);
-	if (get_status(SYS_STATUS_SERIAL_ACTIVE)) {
-		set_status(SYS_STATUS_SERIAL_ACTIVE, false);
-	}
 	if (invalidate) {
 		console_serial_stop();
 	} else {
 		console_serial_close();
 	}
-	log_backend_disable(log_backend_get_by_name("log_backend_uart"));
+	const struct log_backend *backend = log_backend_get_by_name("log_backend_uart");
+	if (backend != NULL) {
+		log_backend_disable(backend);
+	}
+	if (get_status(SYS_STATUS_SERIAL_ACTIVE)) {
+		set_status(SYS_STATUS_SERIAL_ACTIVE, false);
+	}
+}
+#endif
+
+static void receiver_usb_set_configured(bool configured, bool removed)
+{
+	k_mutex_lock(&usb_serial_transition_lock, K_FOREVER);
+	if (removed) {
+		usb_vbus_removed = true;
+		atomic_set(&usb_enabled, false);
+	}
+	configured = configured && !usb_vbus_removed;
+	/* USBD suppresses redundant SET_CONFIGURATION, so a second open implies a missed loss. */
+	bool was_configured = atomic_set(&usb_configured, configured) != 0;
+	if (!configured || was_configured) {
+#if DFU_EXISTS
+		button_checked = false;
+		button_raw_recheck_pending = false;
+#endif
+#if USB_CONSOLE_IS_CDC
+#if ADAFRUIT_BOOTLOADER
+		dtr_was_high = false;
+#endif
+		usb_close_serial_locked(true);
+#endif
+#if defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID)
+		data_collect_cdc_usb_reset();
+#endif
+	}
+	if (receiver_usb_state_callback != NULL) {
+		receiver_usb_state_callback(configured);
+	}
 	k_mutex_unlock(&usb_serial_transition_lock);
+	k_event_post(&receiver_events, RECEIVER_EVENT_USB);
 }
 
 static void status_cb(struct usbd_context *const ctx, const struct usbd_msg *const msg)
 {
-	int ret;
-	int disable_ret;
 	switch (msg->type) {
 	case USBD_MSG_RESET:
-		receiver_usb_set_configured(false);
-		usb_close_serial(true);
+		receiver_usb_set_configured(false, false);
 		break;
 	case USBD_MSG_CONFIGURATION:
-		receiver_usb_set_configured(msg->status != 0);
-		if (msg->status == 0) {
-			usb_close_serial(true);
-		}
+		receiver_usb_set_configured(msg->status != 0, false);
 		break;
 	case USBD_MSG_VBUS_READY:
-		ret = usb_enable_device(ctx);
+		usb_enable_device(ctx, true);
+		break;
+	case USBD_MSG_VBUS_REMOVED: {
+		receiver_usb_set_configured(false, true);
+		int ret = usbd_disable(ctx);
 		if (ret != 0) {
-			LOG_ERR("Failed to enable USB device: %d", ret);
+			LOG_ERR("Failed to disable USB device: %d", ret);
 		}
 		break;
-	case USBD_MSG_VBUS_REMOVED:
-		receiver_usb_set_configured(false);
-		usb_close_serial(true);
-		usb_enabled = false;
-		disable_ret = usbd_disable(ctx);
-		if (disable_ret != 0) {
-			LOG_ERR("Failed to disable USB device: %d", disable_ret);
+	}
+	case USBD_MSG_CDC_ACM_CONTROL_LINE_STATE:
+	case USBD_MSG_CDC_ACM_LINE_CODING:
+#if USB_CONSOLE_IS_CDC
+		if (msg->dev == dev_console) {
+			k_event_post(&receiver_events, RECEIVER_EVENT_USB);
+			break;
 		}
+#endif
+#if defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID)
+		if (msg->type == USBD_MSG_CDC_ACM_CONTROL_LINE_STATE &&
+		    msg->dev == DEVICE_DT_GET(DT_NODELABEL(cdc_acm_uart1))) {
+			data_collect_cdc_line_state_changed(msg->dev);
+		}
+#endif
 		break;
 	default:
 		LOG_DBG("USBD message %s unhandled", usbd_msg_type_string(msg->type));
@@ -291,125 +342,91 @@ static void status_cb(struct usbd_context *const ctx, const struct usbd_msg *con
 	}
 }
 
-static void usb_init_thread(void)
+int usb_init(void)
 {
+#if DFU_EXISTS
+	usb_start_time_ms = k_uptime_get();
+#endif
 	int ret = usbd_setup(status_cb);
 	if (ret != 0) {
-		return;
+		return ret;
 	}
-
-	usb_start_time_ms = k_uptime_get();
 	if (!usbd_can_detect_vbus(&slimevr_usbd) || usb_vbus_present()) {
-		ret = usb_enable_device(&slimevr_usbd);
-		if (ret != 0) {
-			LOG_ERR("Failed to enable USB device: %d", ret);
-			return;
-		}
+		return usb_enable_device(&slimevr_usbd, false);
 	}
-
-	k_sem_give(&usb_ctrl_start_sem);
+	return 0;
 }
 
-static void usb_ctrl_thread(void)
+#if USB_CONSOLE_IS_CDC
+static bool usb_service_serial_locked(void)
 {
-	const struct log_backend *const backend = log_backend_get_by_name("log_backend_uart");
-	const struct device *const dev_console = DEVICE_DT_GET(DT_CHOSEN(zephyr_console));
 	uint32_t dtr;
-	uint32_t last_dtr = 0;
-	uint32_t seen_config_epoch = 0;
-	bool serial_active;
-#if DFU_EXISTS
-	bool button_checked_for_config = false;
-	bool button_raw_recheck_pending = false;
+	if (uart_line_ctrl_get(dev_console, UART_LINE_CTRL_DTR, &dtr) != 0) {
+		return false;
+	}
+
+	bool active = get_status(SYS_STATUS_SERIAL_ACTIVE);
+#if ADAFRUIT_BOOTLOADER
+	bool falling = dtr_was_high && !dtr;
+	dtr_was_high = dtr != 0;
+	uint32_t baudrate;
+	if (falling && uart_line_ctrl_get(dev_console, UART_LINE_CTRL_BAUD_RATE, &baudrate) == 0 &&
+	    baudrate == 1200) {
+		usb_close_serial_locked(true);
+		NRF_POWER->GPREGRET = ADAFRUIT_DFU_MAGIC_SERIAL_ONLY_RESET;
+		return true;
+	}
+#endif
+	if (dtr && !active) {
+		set_status(SYS_STATUS_SERIAL_ACTIVE, true);
+		console_serial_start();
+		const struct log_backend *backend = log_backend_get_by_name("log_backend_uart");
+		if (backend != NULL) {
+			log_backend_enable(backend, backend->cb->ctx, CONFIG_LOG_MAX_LEVEL);
+		}
+	} else if (!dtr && active) {
+		usb_close_serial_locked(false);
+	}
+	return false;
+}
 #endif
 
-	k_sem_take(&usb_ctrl_start_sem, K_FOREVER);
+int64_t usb_service(void)
+{
+	k_mutex_lock(&usb_serial_transition_lock, K_FOREVER);
+	if (!receiver_usb_is_configured()) {
+		k_mutex_unlock(&usb_serial_transition_lock);
+		return INT64_MAX;
+	}
 
-	// The watcher is permanent; USB lifecycle events only gate its polling.
-	while (1) {
-		uint32_t config_epoch = (uint32_t)atomic_get(&usb_config_epoch);
-
-		if (!receiver_usb_is_configured()) {
-			last_dtr = 0;
-			seen_config_epoch = config_epoch;
+	int64_t now = k_uptime_get();
+	int64_t deadline = now + 1000;
 #if DFU_EXISTS
-			button_checked_for_config = false;
-			button_raw_recheck_pending = false;
-#endif
-			k_msleep(10);
-			continue;
-		}
-
-		if (config_epoch != seen_config_epoch) {
-			seen_config_epoch = config_epoch;
-			last_dtr = 0;
-#if DFU_EXISTS
-			button_checked_for_config = false;
-			button_raw_recheck_pending = false;
-#endif
-		}
-
-#if DFU_EXISTS
-		if (!button_checked_for_config) {
-			int64_t since_start_ms = k_uptime_get() - usb_start_time_ms;
-			bool enter_dfu = since_start_ms < 100
-				? button_read_filtered()
-				: button_read();
-			button_checked_for_config = true;
-			button_raw_recheck_pending = since_start_ms < 100;
-			if (enter_dfu) {
-				sys_enter_dfu(false);
-			}
-		} else if (button_raw_recheck_pending &&
-			   k_uptime_get() - usb_start_time_ms >= 100) {
-			button_raw_recheck_pending = false;
-			if (button_read()) {
-				sys_enter_dfu(false);
-			}
-		}
-#endif
-
-		dtr = 0;
-		if (uart_line_ctrl_get(dev_console, UART_LINE_CTRL_DTR, &dtr) != 0) {
-			dtr = 0;
-		}
-		serial_active = get_status(SYS_STATUS_SERIAL_ACTIVE);
-		if (dtr == last_dtr && ((dtr != 0U) == serial_active)) {
-			k_msleep(10);
-			continue;
-		}
-		last_dtr = dtr;
-
-		if (dtr) {
-			k_mutex_lock(&usb_serial_transition_lock, K_FOREVER);
-			if (receiver_usb_is_configured()) {
-				set_status(SYS_STATUS_SERIAL_ACTIVE, true);
-				console_serial_start();
-				log_backend_enable(backend, backend->cb->ctx, CONFIG_LOG_MAX_LEVEL);
-			}
+	int64_t raw_deadline = usb_start_time_ms + 100;
+	if (!button_checked || (button_raw_recheck_pending && now >= raw_deadline)) {
+		bool early = now < raw_deadline;
+		bool pressed = early ? button_read_filtered() : button_read();
+		button_checked = true;
+		button_raw_recheck_pending = early && !pressed;
+		if (pressed) {
 			k_mutex_unlock(&usb_serial_transition_lock);
-		} else {
-#if CONFIG_BUILD_OUTPUT_UF2
-			// Adafruit UF2 supports the 1200 baud serial-only DFU touch.
-			uint32_t baudrate = 0;
-			bool request_dfu = uart_line_ctrl_get(dev_console, UART_LINE_CTRL_BAUD_RATE,
-							      &baudrate) == 0 && baudrate == 1200;
-			if (request_dfu) {
-				NRF_POWER->GPREGRET = ADAFRUIT_DFU_MAGIC_SERIAL_ONLY_RESET;
-				usb_close_serial(true);
-				k_msleep(100);
-				sys_request_system_reboot();
-				continue;
-			}
-#endif
-			usb_close_serial(false);
+			sys_enter_dfu(false);
+			return deadline;
 		}
 	}
-}
+	if (button_raw_recheck_pending) {
+		deadline = raw_deadline;
+	}
+#endif
+#if USB_CONSOLE_IS_CDC
+	bool reboot = usb_service_serial_locked();
+#endif
+	k_mutex_unlock(&usb_serial_transition_lock);
 
-/* below ESB_THREAD_PRIORITY; the USB control watcher stays alive across
- * configuration changes, while one-shot USB init must not outrank radio. */
-K_THREAD_DEFINE(usb_ctrl_thread_id, 512, usb_ctrl_thread, NULL, NULL, NULL,
-		USB_INIT_THREAD_PRIORITY, 0, 0);
-K_THREAD_DEFINE(usb_init_thread_id, 512, usb_init_thread, NULL, NULL, NULL,
-		USB_INIT_THREAD_PRIORITY, 0, 500);
+#if USB_CONSOLE_IS_CDC
+	if (reboot) {
+		sys_request_system_reboot();
+	}
+#endif
+	return deadline;
+}

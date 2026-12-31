@@ -23,6 +23,7 @@
 #ifndef SLIMENRF_ESB_OTA_RECEIVER_H
 #define SLIMENRF_ESB_OTA_RECEIVER_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include "connection/esb.h"
@@ -32,6 +33,9 @@
  */
 #define OTA_DATA_HEADER_SIZE    4
 #define OTA_DATA_MAX_PAYLOAD    60
+#define OTA_DATA_CRC32_SIZE     4
+#define OTA_STATUS_PACKET_SIZE  13
+#define OTA_STATUS_CAP_DATA_CRC32 0x01
 
 #define OTA_STATUS_IDLE             0x00
 #define OTA_STATUS_READY            0x01
@@ -51,6 +55,9 @@
 #define OTA_BOARD_TARGET_MAX    48
 #define OTA_BEGIN_PACKET_SIZE   64
 #define OTA_FW_INFO_PACKET_SIZE 66
+/* Byte 66 pads HID chunk 4; chunk 5 starts with the tagged UF2 version. */
+#define OTA_FW_INFO_UF2_SIZE    71
+#define OTA_FW_INFO_UF2_TAG     0xB1u
 
 #define OTA_BOOTLOADER_NONE          0
 #define OTA_BOOTLOADER_ADAFRUIT_UF2  1
@@ -67,6 +74,10 @@
 #define HID_OTA_ACTIVATE        0xF6
 #define HID_OTA_ABORT           0xF7
 
+/* STATUS byte 11: optional receiver-side BEGIN detail (zero for tracker status). */
+#define OTA_BEGIN_DETAIL_DIRECT_REQUIRED  1
+#define OTA_BEGIN_DETAIL_BUSY             2
+
 /*
  * Seq-indexed ring buffer for OTA data packets (HID → ESB ACK).
  * Must be power of 2. Indexed by seq number: ring[seq & MASK].
@@ -79,9 +90,12 @@
 /* Maximum number of trackers updated in parallel */
 #define OTA_MAX_PARALLEL        4
 
+/* Fragment a FW_INFO packet in thread context. Tracker IDs require a live relay snapshot. */
+void ota_send_fw_info(const uint8_t *data, size_t len);
+
 /**
  * Check if an OTA session is active for any tracker.
- * ISR-safe (reads volatile).
+ * ISR-safe. Uses a short spinlock and does not sleep.
  */
 bool esb_ota_relay_is_active(void);
 
@@ -89,11 +103,6 @@ bool esb_ota_relay_is_active(void);
  * Check if a specific tracker is participating in the current OTA session.
  */
 bool esb_ota_relay_is_target(uint8_t tracker_id);
-
-/**
- * Get the number of active OTA targets.
- */
-uint8_t esb_ota_relay_get_num_targets(void);
 
 /** Return true while an OTA abort tombstone remains active for a tracker. */
 bool esb_ota_relay_abort_pending(uint8_t tracker_id);
@@ -111,9 +120,9 @@ void esb_ota_forget_tracker(uint8_t tracker_id);
 void esb_ota_relay_process_hid(const uint8_t *data, size_t len);
 
 /**
- * Called from esb_ack_handler_cb (radio ISR context) when a tracker
- * in OTA mode sends a status/poll packet. Fills the ACK payload
- * with the OTA data packet matching the tracker's next_seq.
+ * Called from esb_ack_handler_cb (radio ISR context) for normal PINGs
+ * and OTA STATUS polls. The first BEGIN is returned only on a PING.
+ * Once BEGIN is confirmed, STATUS polls pull DATA by next_seq.
  *
  * Uses seq-indexed lookup: the tracker's next_seq from the STATUS
  * packet directly indexes the ring buffer. If the ACK is lost,
@@ -124,7 +133,7 @@ void esb_ota_relay_process_hid(const uint8_t *data, size_t len);
  * @param pipe_id      ESB pipe
  * @param ack_payload  ACK payload to fill
  * @param has_ack      Set to true if ACK payload was filled
- * @param rx_data      Received packet data (STATUS), or NULL
+ * @param rx_data      Received PING or STATUS
  * @param rx_len       Length of rx_data
  */
 void esb_ota_relay_fill_ack(uint8_t tracker_id, uint32_t pipe_id,
@@ -138,8 +147,9 @@ void esb_ota_relay_fill_ack(uint8_t tracker_id, uint32_t pipe_id,
  *
  * @param data   Received ESB packet data
  * @param len    Packet length
+ * @param rx_ticks Radio receive tick attached to this packet in the RX FIFO
  */
-void esb_ota_relay_process_tracker_packet(const uint8_t *data, size_t len);
+void esb_ota_relay_process_tracker_packet(const uint8_t *data, size_t len, uint32_t rx_ticks);
 
 /**
  * Process OTA commands from the console.
